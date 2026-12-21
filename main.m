@@ -248,6 +248,7 @@ static UIButton *SWMakePill(NSString *symbol, UIColor *color) {
 
 #pragma mark - Album picker (visual)
 
+static void SWRunSelfTest(UIWindow *win);
 static NSString *const SWNewAlbumKey = @"⁣new";
 
 // Shared album collections in Photos with this name.
@@ -535,6 +536,81 @@ static void SWProbeIfAsked(void) {
         NSUInteger withEmail = 0;
         for (NSDictionary *pp in people) if (pp[@"email"]) withEmail++;
         [out appendFormat:@"album%lu:%@ people=%@ withEmail=%lu\n", (unsigned long)i++, t, people ? @(people.count) : @"nil", (unsigned long)withEmail];
+    }
+    // Map of the first few albums' records: relationships with counts, and the field names of
+    // whatever they point to. Plus method names that mention members on the album classes.
+    NSUInteger shown = 0;
+    for (PHAssetCollection *c in r) {
+        if (shown++ >= 3) break;
+        @try {
+            id lib = PHPhotoLibrary.sharedPhotoLibrary, pl = nil;
+            for (NSString *k in @[@"photoLibrary", @"photoLibraryForCurrentQueueQoS"]) if ((pl = SWValue(lib, k))) break;
+            NSManagedObjectContext *ctx = SWValue(pl, @"managedObjectContext");
+            NSManagedObjectID *oid = SWValue(c, @"objectID");
+            if (![ctx isKindOfClass:NSManagedObjectContext.class] || ![oid isKindOfClass:NSManagedObjectID.class]) continue;
+            [ctx performBlockAndWait:^{
+                @try {
+                    NSManagedObject *mo = [ctx existingObjectWithID:oid error:nil];
+                    [out appendFormat:@"\nmap%lu entity=%@ class=%s\n", (unsigned long)shown, mo.entity.name, object_getClassName(mo)];
+                    NSMutableArray *attrs = [NSMutableArray array];
+                    for (NSString *k in mo.entity.attributesByName) if ([mo valueForKey:k]) [attrs addObject:k];
+                    [out appendFormat:@" attrs: %@\n", [attrs componentsJoinedByString:@","]];
+                    [mo.entity.relationshipsByName enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSRelationshipDescription *rd, BOOL *stop) {
+                        id v = [mo valueForKey:k];
+                        NSUInteger n = rd.isToMany ? [v count] : (v ? 1 : 0);
+                        [out appendFormat:@" rel %@ -> %@ n=%lu", k, rd.destinationEntity.name, (unsigned long)n];
+                        id first = rd.isToMany ? ([v respondsToSelector:@selector(firstObject)] ? [v firstObject] : [v anyObject]) : v;
+                        if (n && [first isKindOfClass:NSManagedObject.class] && n < 5000) {
+                            NSMutableArray *f = [NSMutableArray array];
+                            for (NSString *a in ((NSManagedObject *)first).entity.attributesByName) if ([first valueForKey:a]) [f addObject:a];
+                            [out appendFormat:@" fields=%@", [f componentsJoinedByString:@","]];
+                        }
+                        [out appendString:@"\n"];
+                    }];
+                } @catch (id e) { [out appendFormat:@" map exc=%@\n", e]; }
+            }];
+        } @catch (id e) { [out appendFormat:@" map exc=%@\n", e]; }
+    }
+    @try {
+        id lib = PHPhotoLibrary.sharedPhotoLibrary, pl = nil;
+        for (NSString *k in @[@"photoLibrary", @"photoLibraryForCurrentQueueQoS"]) if ((pl = SWValue(lib, k))) break;
+        NSManagedObjectContext *ctx = SWValue(pl, @"managedObjectContext");
+        if ([ctx isKindOfClass:NSManagedObjectContext.class]) [ctx performBlockAndWait:^{
+            @try {
+                NSManagedObjectModel *model = ctx.persistentStoreCoordinator.managedObjectModel;
+                for (NSEntityDescription *e in model.entities) {
+                    NSString *ln = e.name.lowercaseString;
+                    if (!([ln containsString:@"cloud"] || [ln containsString:@"comment"] || [ln containsString:@"invit"] || [ln containsString:@"person"] || [ln containsString:@"share"] || [ln containsString:@"particip"])) continue;
+                    NSFetchRequest *fr = [NSFetchRequest fetchRequestWithEntityName:e.name];
+                    NSUInteger n = [ctx countForFetchRequest:fr error:nil];
+                    [out appendFormat:@"\nentity %@ n=%lu attrs=%@", e.name, (unsigned long)n, [e.attributesByName.allKeys componentsJoinedByString:@","]];
+                }
+                // Relationships of one asset in a shared album
+                PHAssetCollection *c0 = r.firstObject;
+                PHAsset *a0 = c0 ? [PHAsset fetchAssetsInAssetCollection:c0 options:nil].firstObject : nil;
+                NSManagedObjectID *aid = SWValue(a0, @"objectID");
+                NSManagedObject *am = [aid isKindOfClass:NSManagedObjectID.class] ? [ctx existingObjectWithID:aid error:nil] : nil;
+                [am.entity.relationshipsByName enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSRelationshipDescription *rd, BOOL *stop) {
+                    id v = [am valueForKey:k];
+                    NSUInteger n = rd.isToMany ? [v count] : (v ? 1 : 0);
+                    if (n) [out appendFormat:@"\nassetrel %@ -> %@ n=%lu", k, rd.destinationEntity.name, (unsigned long)n];
+                }];
+            } @catch (id e) { [out appendFormat:@"\nentity exc=%@", e]; }
+        }];
+    } @catch (id e) {}
+    for (id obj in @[r.firstObject ?: NSNull.null]) {
+        for (Class k = [obj class]; k && k != NSObject.class; k = class_getSuperclass(k)) {
+            unsigned n = 0;
+            Method *ms = class_copyMethodList(k, &n);
+            NSMutableArray *hits = [NSMutableArray array];
+            for (unsigned i = 0; i < n; i++) {
+                NSString *m = NSStringFromSelector(method_getName(ms[i])), *lm = m.lowercaseString;
+                if ([lm containsString:@"subscri"] || [lm containsString:@"invit"] || [lm containsString:@"particip"] || [lm containsString:@"member"] || [lm containsString:@"owner"])
+                    [hits addObject:m];
+            }
+            free(ms);
+            if (hits.count) [out appendFormat:@"\nmethods %s: %@\n", class_getName(k), [hits componentsJoinedByString:@" "]];
+        }
     }
     [out writeToFile:[docs stringByAppendingPathComponent:@"sweep-probe.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
@@ -1767,7 +1843,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
         _keepStamp = [self stampWithText:@"KEEP" color:UIColor.systemGreenColor angle:-0.25];
         _deleteStamp = [self stampWithText:@"DELETE" color:UIColor.systemRedColor angle:0.25];
         _shareStamp = [self stampWithText:@"ALBUM" color:UIColor.systemBlueColor angle:0];
-        _laterStamp = [self stampWithText:@"LATER" color:UIColor.systemGrayColor angle:0];
+        _laterStamp = [self stampWithText:@"LATER" color:SWHex(0xFFB340) angle:0];
     }
     return self;
 }
@@ -2901,21 +2977,30 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
     }
     self.albums = s.queuedAlbums;
     self.assets = assets;
-    NSMutableSet *dupes = [NSMutableSet set];
-    NSMutableDictionary *people = [NSMutableDictionary dictionary];
-    for (NSString *name in self.albums) {
-        if ([name isEqualToString:SWHiddenKey]) continue;
-        NSArray<PHAsset *> *inAlbum = SWSharedAlbumAssets(name);
-        for (PHAsset *a in assets[name]) if (SWCopyInAlbum(a, inAlbum)) [dupes addObject:a.localIdentifier];
-        people[name] = SWPeopleLine(SWAlbumPeople(name));
-    }
-    self.dupes = dupes;
-    self.peopleLines = people;
-    // Then, in the background, photos that look like something already in the album.
+    if (!self.dupes) self.dupes = [NSSet set];
+    if (!self.peopleLines) self.peopleLines = @{};
+    // The screen shows right away; copies already in each album and who's in it fill in after.
     NSDictionary *queuedAssets = [assets copy];
-    NSSet *known = [dupes copy];
+    NSArray *albumNames = [self.albums copy];
     __weak typeof(self) w = self;
     dispatch_async(SWHashQueue(), ^{
+        NSMutableSet *known = [NSMutableSet set];
+        NSMutableDictionary *people = [NSMutableDictionary dictionary];
+        for (NSString *name in albumNames) {
+            if ([name isEqualToString:SWHiddenKey]) continue;
+            @autoreleasepool {
+                NSArray<PHAsset *> *inAlbum = SWSharedAlbumAssets(name);
+                for (PHAsset *a in queuedAssets[name]) if (SWCopyInAlbum(a, inAlbum)) [known addObject:a.localIdentifier];
+                people[name] = SWPeopleLine(SWAlbumPeople(name));
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!w || w.assets != queuedAssets) return;
+            w.dupes = [known copy];
+            w.peopleLines = people;
+            [w.collectionView reloadData];
+        });
+        // Then photos that look like something already in the album.
         NSMutableSet *more = [NSMutableSet set];
         for (NSString *name in queuedAssets) {
             if ([name isEqualToString:SWHiddenKey]) continue;
@@ -3155,6 +3240,10 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 @property (nonatomic, strong) UIControl *dim;
 @property (nonatomic, strong) UIVisualEffectView *tray;
 @property (nonatomic, strong) UILabel *trayTitle;
+@property (nonatomic, strong) UIView *glow;
+@property (nonatomic, strong) CAGradientLayer *glowLayer;
+@property (nonatomic) BOOL pastLine;
+@property (nonatomic, strong) UIButton *toast;
 @property (nonatomic, strong) UIScrollView *trayScroll;
 @property (nonatomic) BOOL picking;
 @property (nonatomic, strong) UILabel *hoverDate;
@@ -3250,6 +3339,14 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [self.view addSubview:self.backCard];
     [self.view addSubview:self.topCard];
     self.backCard.hidden = self.topCard.hidden = YES;
+    self.glow = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.glow.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.glow.userInteractionEnabled = NO;
+    self.glow.alpha = 0;
+    self.glowLayer = [CAGradientLayer layer];
+    self.glowLayer.type = kCAGradientLayerRadial;
+    [self.glow.layer addSublayer:self.glowLayer];
+    [self.view insertSubview:self.glow atIndex:0];
 
     UILayoutGuide *g = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -3295,9 +3392,9 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [self.view addSubview:self.tray];
 
     self.trayTitle = [UILabel new];
-    self.trayTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    self.trayTitle.textColor = UIColor.secondaryLabelColor;
-    self.trayTitle.textAlignment = NSTextAlignmentCenter;
+    self.trayTitle.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    self.trayTitle.textColor = UIColor.labelColor;
+    self.trayTitle.textAlignment = NSTextAlignmentLeft;
     self.trayTitle.adjustsFontSizeToFitWidth = YES;
     self.trayTitle.minimumScaleFactor = 0.75;
     [self.tray.contentView addSubview:self.trayTitle];
@@ -3314,6 +3411,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.trayScroll = [UIScrollView new];
     self.trayScroll.delegate = (id<UIScrollViewDelegate>)self;
     self.trayScroll.showsHorizontalScrollIndicator = NO;
+    self.trayScroll.clipsToBounds = YES; // albums slide under the edge, never under the pinned Hidden
     self.trayScroll.alwaysBounceHorizontal = YES;
     self.trayScroll.clipsToBounds = NO;
     [self.tray.contentView addSubview:self.trayScroll];
@@ -3595,6 +3693,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             self.topCard.center = CGPointMake(c0.x + t.x, c0.y + t.y);
             self.topCard.transform = CGAffineTransformMakeRotation(t.x / 700.0);
             [self.topCard setDrag:t];
+            [self showGlow:t];
             CGFloat p = MIN(1, MAX(fabs(t.x), fabs(t.y)) / 150.0);
             self.backCard.transform = CGAffineTransformMakeScale(0.94 + 0.06 * p, 0.94 + 0.06 * p);
             break;
@@ -3602,6 +3701,8 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
         case UIGestureRecognizerStateEnded:
         case UIGestureRecognizerStateCancelled: {
             self.dragging = NO;
+            self.pastLine = NO;
+            [UIView animateWithDuration:0.3 animations:^{ self.glow.alpha = 0; }];
             CGPoint v = [g velocityInView:self.view];
             BOOL ended = g.state == UIGestureRecognizerStateEnded;
             BOOL vertical = t.y < 0 && fabs(t.y) > fabs(t.x);
@@ -3618,6 +3719,73 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
         }
         default: break;
     }
+}
+
+// Green from the right (keep), red from the left (delete), amber from the top (later), blue from
+// the bottom (shared album). Faint while dragging, full once you're past the line.
+- (void)showGlow:(CGPoint)t {
+    CGFloat ax = fabs(t.x), ay = fabs(t.y), p;
+    UIColor *c;
+    CGPoint st, en;
+    if (ax >= ay) {
+        p = ax / 120.0;
+        if (t.x > 0) { c = SWHex(0x30D158); st = CGPointMake(1, 0.5); en = CGPointMake(0.25, 1.05); }
+        else { c = SWHex(0xFF453A); st = CGPointMake(0, 0.5); en = CGPointMake(0.75, 1.05); }
+    } else {
+        p = ay / 110.0;
+        if (t.y < 0) { c = SWHex(0xFFB340); st = CGPointMake(0.5, 0); en = CGPointMake(1.15, 0.38); }
+        else { c = SWHex(0x0A84FF); st = CGPointMake(0.5, 1); en = CGPointMake(1.15, 0.62); }
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.glowLayer.frame = self.glow.bounds;
+    self.glowLayer.colors = @[(id)[c colorWithAlphaComponent:0.6].CGColor, (id)[c colorWithAlphaComponent:0].CGColor];
+    self.glowLayer.startPoint = st;
+    self.glowLayer.endPoint = en;
+    [CATransaction commit];
+    BOOL past = p >= 1;
+    self.glow.alpha = past ? 1 : MIN(1, p) * 0.45;
+    if (past && !self.pastLine) [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    self.pastLine = past;
+}
+
+// A note of what just happened, with Undo. It fades on its own.
+- (void)note:(NSString *)text symbol:(NSString *)symbol color:(UIColor *)color {
+    [self.toast removeFromSuperview];
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIFont *f = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    NSMutableAttributedString *t = [SWSymbolText(symbol, text, f, color) mutableCopy];
+    [t appendAttributedString:[[NSAttributedString alloc] initWithString:@"     Undo" attributes:@{
+        NSFontAttributeName: f, NSForegroundColorAttributeName: self.view.tintColor ?: UIColor.systemIndigoColor}]];
+    [b setAttributedTitle:t forState:UIControlStateNormal];
+    b.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    b.contentEdgeInsets = UIEdgeInsetsMake(10, 18, 10, 18);
+    b.layer.cornerRadius = 20;
+    b.layer.shadowColor = UIColor.blackColor.CGColor;
+    b.layer.shadowOpacity = 0.25;
+    b.layer.shadowRadius = 10;
+    b.layer.shadowOffset = CGSizeMake(0, 4);
+    [b addTarget:self action:@selector(undo) forControlEvents:UIControlEventTouchUpInside];
+    [b sizeToFit];
+    CGFloat W = self.view.bounds.size.width;
+    CGFloat w = MIN(b.bounds.size.width, W - 40), h = 40;
+    UIView *below = self.quickBar.hidden ? self.buttons : self.quickBar;
+    CGFloat y = CGRectGetMinY(below.frame) - h - 12;
+    b.frame = CGRectMake((W - w) / 2, y, w, h);
+    b.alpha = 0;
+    b.transform = CGAffineTransformMakeTranslation(0, 8);
+    [self.view addSubview:b];
+    self.toast = b;
+    [UIView animateWithDuration:0.2 animations:^{ b.alpha = 1; b.transform = CGAffineTransformIdentity; }];
+    __weak UIButton *wb = b;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.3 animations:^{ wb.alpha = 0; } completion:^(BOOL f2) { if (wb.alpha == 0) [wb removeFromSuperview]; }];
+    });
+}
+
+- (void)noteDrop:(NSString *)album {
+    if ([album isEqualToString:SWHiddenKey]) [self note:@"Hidden" symbol:@"eye.slash.fill" color:UIColor.systemGrayColor];
+    else [self note:album symbol:@"person.2.fill" color:UIColor.systemBlueColor];
 }
 
 - (CGPoint)offscreenFor:(SWAction)action {
@@ -3675,6 +3843,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     PHAsset *a = self.topCard.asset;
     if (!a || self.animating || self.picking) return;
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    [self note:@"Later · back of the pile" symbol:@"clock.arrow.circlepath" color:SWHex(0xFFB340)];
     self.animating = YES;
     SWCardView *gone = self.topCard;
     [gone setDrag:CGPointMake(0, -200)];
@@ -3699,6 +3868,8 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     if (!a || self.animating || self.picking) return;
     if (action == SWActionShare) { [self openTray]; return; }
     [self record:action album:nil];
+    if (action == SWActionDelete) [self note:@"Marked to delete" symbol:@"trash.fill" color:UIColor.systemRedColor];
+    else [self note:@"Kept" symbol:@"checkmark.circle.fill" color:UIColor.systemGreenColor];
 
     self.animating = YES;
     SWCardView *gone = self.topCard;
@@ -3728,6 +3899,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     if (!self.topCard.asset || self.animating || self.picking) return;
     SWCardView *gone = self.topCard;
     [self record:SWActionShare album:album];
+    [self noteDrop:album];
     self.animating = YES;
     CGPoint target = [b convertPoint:CGPointMake(CGRectGetMidX(b.bounds), CGRectGetMidY(b.bounds)) toView:self.view];
     [self.view bringSubviewToFront:gone];
@@ -3746,7 +3918,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 
 #pragma mark Shared album tray
 
-- (CGFloat)trayHeight { return 176 + self.view.safeAreaInsets.bottom; }
+- (CGFloat)trayHeight { return 262 + self.view.safeAreaInsets.bottom; }
 
 - (SWBucket *)addBucket:(SWBucketKind)kind album:(NSString *)album x:(CGFloat)x {
     SWBucket *b = [[SWBucket alloc] initWithFrame:CGRectMake(x, 14, 76, 114)];
@@ -3839,48 +4011,54 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     for (UIView *v in self.tray.contentView.subviews.copy) if ([v isKindOfClass:SWBucket.class] || v.tag == 7301 || v.tag == 7302) [v removeFromSuperview];
     // Every shared album in one row, most recently used first; scroll for the rest.
     NSArray<NSString *> *albums = SWStore.shared.albumChoices;
-    self.trayTitle.text = @"Drop it into an album";
+    self.trayTitle.text = @"Shared Albums";
     CGFloat x = 18;
     for (NSString *name in albums) { [self addBucket:SWBucketAlbum album:name x:x]; x += 76 + 16; }
     x += 2;
-    // Search and New sit in the top row, always in reach. Each has an invisible bucket behind it
-    // so a photo dropped through it still flies to that spot.
-    CGFloat bx = self.view.bounds.size.width - 16;
-    for (NSInteger i = 0; i < 2; i++) {
-        BOOL isNew = i == 0;
+    // Search, New and Hidden: a row of pills under the title, always in reach. Each has an invisible
+    // bucket behind it so a photo dropped through it still flies to that spot.
+    CGFloat bx = 20;
+    NSArray *pills = @[@[@"magnifyingglass", @"Search", @(SWBucketMore), @"pinnedSearch", @7311],
+                       @[@"plus", @"New album", @(SWBucketNew), @"pinnedNew", @7310],
+                       @[@"eye.slash", @"Hidden", @(SWBucketAlbum), @"pinnedHidden", @7312]];
+    UIColor *pillFill = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return tc.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.10] : [UIColor colorWithWhite:0 alpha:0.06];
+    }];
+    for (NSArray *pp in pills) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [btn setTitle:isNew ? @" New" : @" Search" forState:UIControlStateNormal];
-        [btn setImage:[UIImage systemImageNamed:isNew ? @"plus" : @"magnifyingglass"] forState:UIControlStateNormal];
-        btn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+        btn.tintColor = UIColor.labelColor;
+        [btn setImage:[UIImage systemImageNamed:pp[0] withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
+        [btn setTitle:[@"  " stringByAppendingString:pp[1]] forState:UIControlStateNormal];
+        [btn setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
         [btn sizeToFit];
-        CGFloat bw = btn.bounds.size.width + 20;
-        bx -= bw;
-        btn.frame = CGRectMake(bx, 6, bw, 30);
-        btn.backgroundColor = UIColor.tertiarySystemFillColor;
-        btn.layer.cornerRadius = 15;
+        CGFloat bw = btn.bounds.size.width + 32;
+        btn.frame = CGRectMake(bx, 50, bw, 36);
+        btn.backgroundColor = pillFill;
+        btn.layer.cornerRadius = 18;
         btn.tag = 7302;
-        [btn addTarget:self action:isNew ? @selector(pinnedNew) : @selector(pinnedSearch) forControlEvents:UIControlEventTouchUpInside];
+        [btn addTarget:self action:NSSelectorFromString(pp[3]) forControlEvents:UIControlEventTouchUpInside];
         [self.tray.contentView addSubview:btn];
-        SWBucket *ghost = [self addBucket:isNew ? SWBucketNew : SWBucketMore album:nil x:0];
+        SWBucketKind kind = (SWBucketKind)[pp[2] integerValue];
+        SWBucket *ghost = [self addBucket:kind album:kind == SWBucketAlbum ? SWHiddenKey : nil x:0];
         [ghost removeFromSuperview];
-        ghost.frame = CGRectMake(CGRectGetMidX(btn.frame) - 38, -20, 76, 114);
+        ghost.frame = CGRectMake(CGRectGetMidX(btn.frame) - 38, CGRectGetMidY(btn.frame) - 38, 76, 114);
         ghost.alpha = 0.01;
         ghost.userInteractionEnabled = NO;
-        ghost.tag = isNew ? 7310 : 7311;
+        ghost.tag = [pp[4] integerValue];
         [self.tray.contentView addSubview:ghost];
-        bx -= 8;
+        bx += bw + 10;
     }
-    self.trayTitle.frame = CGRectMake(16, 12, MAX(80, bx - 24), 20);
-    // Hidden never scrolls away: pinned at the right edge, past a thin divider.
-    CGFloat W0 = self.view.bounds.size.width;
-    SWBucket *hid = [self addBucket:SWBucketAlbum album:SWHiddenKey x:0];
-    [hid removeFromSuperview];
-    hid.frame = CGRectMake(W0 - 76 - 14, CGRectGetMinY(self.trayScroll.frame) + 14, 76, 114);
-    [self.tray.contentView addSubview:hid];
-    UIView *divider = [[UIView alloc] initWithFrame:CGRectMake(W0 - 76 - 24, CGRectGetMinY(self.trayScroll.frame) + 22, 1, 60)];
-    divider.backgroundColor = UIColor.separatorColor;
-    divider.tag = 7301;
-    [self.tray.contentView addSubview:divider];
+    [self.tray.contentView bringSubviewToFront:self.trayScroll];
+    for (UIView *v in self.tray.contentView.subviews) if (v.tag == 7302) [self.tray.contentView bringSubviewToFront:v];
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(20, CGRectGetMaxY(self.trayScroll.frame) - 2, self.view.bounds.size.width - 40, 18)];
+    hint.text = @"Press and hold an album to look inside";
+    hint.font = [UIFont systemFontOfSize:13];
+    hint.textColor = UIColor.secondaryLabelColor;
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.tag = 7302;
+    [self.tray.contentView addSubview:hint];
     self.trayScroll.contentSize = CGSizeMake(x, 134);
     // Center the row when it doesn't fill the width.
     CGFloat W = self.trayScroll.bounds.size.width;
@@ -3899,8 +4077,8 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     CGFloat trayH = [self trayHeight];
     self.dim.frame = self.view.bounds;
     self.tray.frame = CGRectMake(0, H, W, trayH);
-    self.trayTitle.frame = CGRectMake(16, 12, W - 32, 20);
-    self.trayScroll.frame = CGRectMake(0, 30, W - 76 - 26, 140); // Hidden sits pinned to the right
+    self.trayTitle.frame = CGRectMake(20, 16, W - 40, 22);
+    self.trayScroll.frame = CGRectMake(0, 92, W, 136);
     [self buildBuckets];
 
     self.dim.hidden = NO;
@@ -3995,6 +4173,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [self presentViewController:nav animated:YES completion:nil];
 }
 
+- (void)pinnedHidden { SWBucket *b = (SWBucket *)[self.tray.contentView viewWithTag:7312]; if (b) [self bucketTapped:b]; }
 - (void)pinnedNew { SWBucket *b = (SWBucket *)[self.tray.contentView viewWithTag:7310]; if (b) [self bucketTapped:b]; }
 - (void)pinnedSearch { SWBucket *b = (SWBucket *)[self.tray.contentView viewWithTag:7311]; if (b) [self bucketTapped:b]; }
 
@@ -4019,6 +4198,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     UIImage *img = gone.imageView.image;
     [gone.layer removeAllAnimations];
     [self record:SWActionShare album:album];
+    [self noteDrop:album];
     self.animating = YES;
     CGPoint target = [b convertPoint:b.thumb.center toView:self.view];
     [UIView animateWithDuration:0.32 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
@@ -4044,6 +4224,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 
 - (void)undo {
     if (self.animating || self.history.count == 0) return;
+    [self.toast removeFromSuperview];
     NSDictionary *h = self.history.lastObject;
     [self.history removeLastObject];
     SWStore *s = SWStore.shared;
@@ -5309,8 +5490,12 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     UIAction *stats = [UIAction actionWithTitle:@"Stats" image:[UIImage systemImageNamed:@"chart.bar.fill"] identifier:nil handler:^(UIAction *x) { [w openStats]; }];
     UIAction *keptPage = [UIAction actionWithTitle:@"Kept photos…" image:[UIImage systemImageNamed:@"checkmark.circle"] identifier:nil handler:^(UIAction *x) { [w openKept]; }];
     if (s.kept.count == 0) keptPage.attributes = UIMenuElementAttributesDisabled;
+    UIAction *test = [UIAction actionWithTitle:@"Run self-test" image:[UIImage systemImageNamed:@"stethoscope"] identifier:nil handler:^(UIAction *x) {
+        SWRunSelfTest(w.view.window);
+    }];
     NSMutableArray<UIMenuElement *> *menuItems = [NSMutableArray arrayWithObjects:info, stats, keptPage, reset, nil];
     if (clearItems.count) [menuItems addObject:clearShared];
+    [menuItems addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[test]]];
     self.navigationItem.leftBarButtonItem.menu = [UIMenu menuWithTitle:@"" children:menuItems];
 }
 
@@ -5737,12 +5922,10 @@ static void SWShot(UIWindow *win, NSString *name) {
     SWLogLine([@"shot " stringByAppendingString:name]);
 }
 
-// When Documents/sweep-selftest exists: open each screen in turn and save a screenshot of it to
-// Documents/selftest. Decisions made during the run are undone so nothing in the library changes.
-static void SWSelfTestIfAsked(UIWindow *win) {
+// Opens each screen in turn and saves a screenshot of it to Documents/selftest (Files app: On My
+// iPhone > Sweep). Decisions made during the run are undone so nothing in the library changes.
+static void SWRunSelfTest(UIWindow *win) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm fileExistsAtPath:SWDocs(@"sweep-selftest")]) return;
-    [fm removeItemAtPath:SWDocs(@"sweep-selftest") error:nil];
     [fm removeItemAtPath:SWDocs(@"selftest") error:nil];
     [fm createDirectoryAtPath:SWDocs(@"selftest") withIntermediateDirectories:YES attributes:nil error:nil];
     UINavigationController *nav = (UINavigationController *)win.rootViewController;
@@ -5769,7 +5952,7 @@ static void SWSelfTestIfAsked(UIWindow *win) {
         ^{ SWShot(win, @"07-after-undo"); if (shared) SWShowPeople(nav.topViewController, shared); },
         ^{ SWShot(win, @"08-members"); [nav.topViewController dismissViewControllerAnimated:NO completion:nil];
            [nav popToRootViewControllerAnimated:NO]; },
-        ^{ SWLogLine(@"done"); },
+        ^{ SWLogLine(@"done"); SWProbeIfAsked(); },
     ];
     SWLogLine(@"start");
     for (NSUInteger i = 0; i < steps.count; i++) {
@@ -5778,6 +5961,14 @@ static void SWSelfTestIfAsked(UIWindow *win) {
             @try { step(); } @catch (NSException *e) { SWLogLine([NSString stringWithFormat:@"step %lu threw %@: %@", (unsigned long)i, e.name, e.reason]); }
         });
     }
+}
+
+// Runs the self-test when Documents/sweep-selftest exists (put there over USB).
+static void SWSelfTestIfAsked(UIWindow *win) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:SWDocs(@"sweep-selftest")]) return;
+    [fm removeItemAtPath:SWDocs(@"sweep-selftest") error:nil];
+    SWRunSelfTest(win);
 }
 
 @implementation SWAppDelegate
