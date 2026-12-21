@@ -1,5 +1,5 @@
 # Build output (built on the iPad, copied back)
-Sweep.ipa
+*.ipa
 Payload/
 .theos/
 packages/
