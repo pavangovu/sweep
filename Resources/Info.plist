@@ -5,6 +5,8 @@
 	<key>CFBundleExecutable</key><string>Sweep</string>
 	<key>CFBundleIdentifier</key><string>com.pavangovu.sweep</string>
 	<key>CFBundleName</key><string>Sweep</string>
+	<key>UIFileSharingEnabled</key><true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key><true/>
 	<key>CFBundleDisplayName</key><string>Sweep</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>

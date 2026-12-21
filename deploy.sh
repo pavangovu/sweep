@@ -9,6 +9,7 @@ IOS="$HOME/tools/go-ios/ios.exe"
 
 echo "== build on iPad"
 scp -q main.m ipad:/var/mobile/sweep/main.m
+scp -q Resources/Info.plist ipad:/var/mobile/sweep/Resources/Info.plist
 ssh ipad 'sh /var/mobile/sweep/build.sh' 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -E "error|warning" && { echo "build failed"; exit 1; } || true
 scp -q ipad:/var/mobile/sweep/Sweep.ipa Sweep.ipa
 

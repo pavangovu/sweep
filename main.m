@@ -14,6 +14,7 @@
 #import <CoreData/CoreData.h>
 #import <CoreLocation/CoreLocation.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 typedef NS_ENUM(NSInteger, SWAction) { SWActionDelete = 0, SWActionKeep = 1, SWActionShare = 2, SWActionSkip = 3 };
 
@@ -264,70 +265,115 @@ static id SWValue(id o, NSString *key) {
     @try { return [o respondsToSelector:NSSelectorFromString(key)] ? [o valueForKey:key] : nil; } @catch (id e) { return nil; }
 }
 
-// The people an album is shared with, read from Photos' own records. iOS has no public way to
-// get this, so it's read carefully and comes back nil if this iOS version won't say.
-static NSArray<NSString *> *SWSubscriberNames(PHAssetCollection *c, NSMutableString *trace) {
+// First non-empty string in v (a string, or a list of them).
+static NSString *SWStr(id v) {
+    if ([v isKindOfClass:NSString.class] && [(NSString *)v length]) return v;
+    if ([v isKindOfClass:NSArray.class] || [v isKindOfClass:NSOrderedSet.class] || [v isKindOfClass:NSSet.class])
+        for (id x in v) if ([x isKindOfClass:NSString.class] && [(NSString *)x length]) return x;
+    return nil;
+}
+
+// Every property name an object has (Core Data attributes included).
+static NSArray<NSString *> *SWKeysOf(id o) {
+    NSMutableOrderedSet<NSString *> *keys = [NSMutableOrderedSet orderedSet];
+    if ([o isKindOfClass:NSManagedObject.class]) [keys addObjectsFromArray:((NSManagedObject *)o).entity.attributesByName.allKeys];
+    for (Class c = [o class]; c && c != NSObject.class && c != NSManagedObject.class; c = class_getSuperclass(c)) {
+        unsigned n = 0;
+        objc_property_t *ps = class_copyPropertyList(c, &n);
+        for (unsigned i = 0; i < n; i++) [keys addObject:@(property_getName(ps[i]))];
+        free(ps);
+    }
+    return keys.array;
+}
+
+static BOOL SWIsEmail(NSString *x) { return [x containsString:@"@"]; }
+
+// The people an album is shared with, read from Photos' own records: [{name, email, state}],
+// state is member / invited / left. nil if this iOS version won't say. trace gets field names only.
+static NSArray<NSDictionary *> *SWSubscribers(PHAssetCollection *c, NSMutableString *trace) {
     @try {
         id lib = PHPhotoLibrary.sharedPhotoLibrary, pl = nil;
-        for (NSString *k in @[@"photoLibrary", @"photoLibraryForCurrentQueueQoS"]) if ((pl = SWValue(lib, k))) { [trace appendFormat:@" lib=%@", k]; break; }
+        for (NSString *k in @[@"photoLibrary", @"photoLibraryForCurrentQueueQoS"]) if ((pl = SWValue(lib, k))) break;
         NSManagedObjectContext *ctx = SWValue(pl, @"managedObjectContext");
         NSManagedObjectID *oid = SWValue(c, @"objectID");
-        [trace appendFormat:@" pl=%s ctx=%s oid=%s", object_getClassName(pl), object_getClassName(ctx), object_getClassName(oid)];
-        if (![ctx isKindOfClass:NSManagedObjectContext.class] || ![oid isKindOfClass:NSManagedObjectID.class]) return nil;
-        __block NSMutableArray<NSString *> *names = nil;
+        if (![ctx isKindOfClass:NSManagedObjectContext.class] || ![oid isKindOfClass:NSManagedObjectID.class]) { [trace appendString:@" no-ctx"]; return nil; }
+        __block NSMutableArray<NSDictionary *> *out = nil;
         [ctx performBlockAndWait:^{
             @try {
-                NSError *err = nil;
-                id mo = [ctx existingObjectWithID:oid error:&err];
+                id mo = [ctx existingObjectWithID:oid error:nil];
                 id records = SWValue(mo, @"cloudAlbumSubscriberRecords");
-                [trace appendFormat:@" mo=%s err=%@ records=%s", object_getClassName(mo), err.localizedDescription, object_getClassName(records)];
+                [trace appendFormat:@" records=%s", object_getClassName(records)];
                 if (![records respondsToSelector:@selector(countByEnumeratingWithState:objects:count:)]) return;
-                names = [NSMutableArray array];
-                SEL nameSel = NSSelectorFromString(@"inviteeDisplayNameIncludingEmail:");
+                out = [NSMutableArray array];
+                BOOL listed = NO;
                 for (id r in records) {
-                    NSString *n = nil;
-                    if ([r respondsToSelector:nameSel]) n = ((id (*)(id, SEL, BOOL))objc_msgSend)(r, nameSel, NO);
-                    if (![n isKindOfClass:NSString.class] || !n.length) {
-                        NSArray *emails = SWValue(r, @"inviteeEmails");
-                        n = [emails isKindOfClass:NSArray.class] ? [emails.firstObject description] : nil;
+                    NSArray<NSString *> *keys = SWKeysOf(r);
+                    if (!listed) { // field names that have something in them — never the values
+                        listed = YES;
+                        NSMutableArray *filled = [NSMutableArray array];
+                        for (NSString *k in keys) if (SWValue(r, k)) [filled addObject:k];
+                        [trace appendFormat:@" class=%s fields=%@", object_getClassName(r), [filled componentsJoinedByString:@","]];
                     }
-                    // No contact name or email: try the other ways Photos may know them.
-                    if (![n isKindOfClass:NSString.class] || !n.length) {
-                        NSString *first = [SWValue(r, @"inviteeFirstName") description], *last = [SWValue(r, @"inviteeLastName") description];
-                        NSString *full = [[NSString stringWithFormat:@"%@ %@", first.length ? first : @"", last.length ? last : @""]
-                                          stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-                        if (!full.length) full = [SWValue(r, @"inviteeFullName") description];
-                        if (!full.length) {
-                            NSArray *phones = SWValue(r, @"inviteePhones");
-                            full = [phones isKindOfClass:NSArray.class] ? [phones.firstObject description] : nil;
-                        }
-                        n = full.length ? full : @"Someone not in your contacts";
+                    NSString *first = SWStr(SWValue(r, @"inviteeFirstName")), *last = SWStr(SWValue(r, @"inviteeLastName"));
+                    NSString *name = [[NSString stringWithFormat:@"%@ %@", first ?: @"", last ?: @""]
+                                      stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                    for (NSString *k in @[@"inviteeFullName", @"inviteeDisplayName", @"fullName", @"displayName"])
+                        if (!name.length) name = SWStr(SWValue(r, k));
+                    SEL sel = NSSelectorFromString(@"inviteeDisplayNameIncludingEmail:");
+                    if (!name.length && [r respondsToSelector:sel]) {
+                        NSString *d = ((id (*)(id, SEL, BOOL))objc_msgSend)(r, sel, NO);
+                        if ([d isKindOfClass:NSString.class] && d.length && !SWIsEmail(d)) name = d;
                     }
-                    NSString *state = [SWValue(r, @"invitationStateDescription") description];
-                    [trace appendFormat:@" [%@]", state];
-                    NSString *lower = state.lowercaseString;
-                    if ([lower containsString:@"unsubscrib"] || [lower containsString:@"declin"]) n = [n stringByAppendingString:@" (left)"];
-                    else if ([lower containsString:@"invit"] || [lower containsString:@"pend"]) n = [n stringByAppendingString:@" (invited)"];
-                    [names addObject:n];
+                    for (NSString *k in keys) { // any other name field this iOS has
+                        if (name.length) break;
+                        NSString *lk = k.lowercaseString;
+                        if (![lk containsString:@"name"] || [lk containsString:@"hash"] || [lk containsString:@"email"] || [lk containsString:@"id"]) continue;
+                        NSString *v = SWStr(SWValue(r, k));
+                        if (v.length && !SWIsEmail(v)) name = v;
+                    }
+                    NSString *email = SWStr(SWValue(r, @"inviteeEmails"));
+                    for (NSString *k in keys) {
+                        if (email.length) break;
+                        NSString *lk = k.lowercaseString;
+                        if (![lk containsString:@"email"] || [lk containsString:@"hash"]) continue;
+                        NSString *v = SWStr(SWValue(r, k));
+                        if (SWIsEmail(v)) email = v;
+                    }
+                    NSString *phone = SWStr(SWValue(r, @"inviteePhones"));
+                    if (!name.length) name = email ?: phone;
+                    if (!name.length) continue;
+                    NSString *lower = [SWValue(r, @"invitationStateDescription") description].lowercaseString ?: @"";
+                    NSString *state = ([lower containsString:@"unsubscrib"] || [lower containsString:@"declin"]) ? @"left"
+                                    : ([lower containsString:@"invit"] || [lower containsString:@"pend"]) ? @"invited" : @"member";
+                    NSMutableDictionary *d = [@{@"name": name, @"state": state} mutableCopy];
+                    if (email.length && ![email isEqualToString:name]) d[@"email"] = email;
+                    [out addObject:d];
                 }
-            } @catch (id e) { [trace appendFormat:@" exc=%@", e]; names = nil; }
+                [trace appendFormat:@" n=%lu", (unsigned long)out.count];
+            } @catch (id e) { [trace appendFormat:@" exc=%@", e]; out = nil; }
         }];
-        return names;
+        return out;
     } @catch (id e) { [trace appendFormat:@" exc=%@", e]; return nil; }
 }
 
-// Who's in an album: {owner, mine, open, people}. people is missing when iOS won't say.
+// Who's in an album: {owner, ownerEmail, mine, open, people}. people is missing when iOS won't say.
 static NSDictionary *SWAlbumPeopleTrace(NSString *album, NSMutableString *trace) {
     PHAssetCollection *c = SWCollectionsNamed(album).firstObject;
     if (!c) return nil;
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
-    NSString *owner = SWValue(c, @"cloudOwnerFullName");
-    if ([owner isKindOfClass:NSString.class] && owner.length) out[@"owner"] = owner;
+    NSString *owner = SWStr(SWValue(c, @"cloudOwnerFullName"));
+    if (!owner) {
+        NSString *f = SWStr(SWValue(c, @"cloudOwnerFirstName")), *l = SWStr(SWValue(c, @"cloudOwnerLastName"));
+        owner = [[NSString stringWithFormat:@"%@ %@", f ?: @"", l ?: @""] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    }
+    if (owner.length) out[@"owner"] = owner;
+    NSString *ownerEmail = SWStr(SWValue(c, @"cloudOwnerEmail"));
+    if (SWIsEmail(ownerEmail)) out[@"ownerEmail"] = ownerEmail;
     out[@"mine"] = @([SWValue(c, @"isOwnedCloudSharedAlbum") boolValue]);
     id open = SWValue(c, @"isCloudMultipleContributorsEnabled") ?: SWValue(c, @"isMultipleContributorCloudSharedAlbum");
     if (open) out[@"open"] = @([open boolValue]);
-    [trace appendFormat:@" class=%s owner=%@ mine=%@ open=%@", object_getClassName(c), owner.length ? @"yes" : @"no", out[@"mine"], open];
-    NSArray *people = SWSubscriberNames(c, trace);
+    [trace appendFormat:@" owner=%@ ownerEmail=%@ mine=%@", owner.length ? @"yes" : @"no", ownerEmail ? @"yes" : @"no", out[@"mine"]];
+    NSArray *people = SWSubscribers(c, trace);
     if (people) out[@"people"] = people;
     return out;
 }
@@ -338,27 +384,52 @@ static NSString *SWPeopleLine(NSDictionary *info) {
     if (!info) return @"Not in Photos yet";
     NSMutableArray *bits = [NSMutableArray array];
     [bits addObject:[info[@"mine"] boolValue] ? @"Your album" : [NSString stringWithFormat:@"Owner: %@", info[@"owner"] ?: @"someone else"]];
-    NSArray<NSString *> *people = [info[@"people"] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"NOT SELF ENDSWITH ' (left)'"]];
     if (info[@"people"]) {
-        if (!people.count) [bits addObject:@"no one else yet"];
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSDictionary *pp in info[@"people"]) if (![pp[@"state"] isEqualToString:@"left"]) [names addObject:pp[@"name"]];
+        if (!names.count) [bits addObject:@"no one else yet"];
         else {
             NSMutableArray *firsts = [NSMutableArray array];
-            for (NSString *n in people) {
+            for (NSString *n in names) {
                 if (firsts.count == 2) break;
                 [firsts addObject:[n componentsSeparatedByString:@" "].firstObject];
             }
             NSString *list = [firsts componentsJoinedByString:@", "];
-            if (people.count > 2) list = [list stringByAppendingFormat:@" +%lu", (unsigned long)(people.count - 2)];
+            if (names.count > 2) list = [list stringByAppendingFormat:@" +%lu", (unsigned long)(names.count - 2)];
             [bits addObject:list];
         }
     }
     return [bits componentsJoinedByString:@"  ·  "];
 }
 
-// Who's in a shared album, as a sheet: owner, members, invited, and people who left.
+static UIImage *SWInitialsImage(NSString *name, CGFloat side) {
+    NSMutableString *ini = [NSMutableString string];
+    for (NSString *w in [name componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet]) {
+        if (w.length && ini.length < 2 && [NSCharacterSet.letterCharacterSet characterIsMember:[w characterAtIndex:0]])
+            [ini appendString:[[w substringToIndex:1] uppercaseString]];
+    }
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
+    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        NSArray *g = @[(id)[UIColor colorWithWhite:0.66 alpha:1].CGColor, (id)[UIColor colorWithWhite:0.50 alpha:1].CGColor];
+        CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)g, NULL);
+        CGContextAddEllipseInRect(ctx.CGContext, CGRectMake(0, 0, side, side));
+        CGContextClip(ctx.CGContext);
+        CGContextDrawLinearGradient(ctx.CGContext, grad, CGPointZero, CGPointMake(0, side), 0);
+        CGGradientRelease(grad);
+        CGColorSpaceRelease(cs);
+        NSString *t = ini.length ? ini : @"?";
+        NSDictionary *at = @{NSFontAttributeName: [UIFont systemFontOfSize:side * 0.4 weight:UIFontWeightSemibold],
+                             NSForegroundColorAttributeName: UIColor.whiteColor};
+        CGSize ts = [t sizeWithAttributes:at];
+        [t drawAtPoint:CGPointMake((side - ts.width) / 2, (side - ts.height) / 2) withAttributes:at];
+    }];
+}
+
+// Who's in a shared album, laid out like Photos' own list: everyone with their email, owner marked.
 @interface SWPeopleViewController : UITableViewController
 @property (nonatomic, copy) NSString *album;
-@property (nonatomic, strong) NSArray<NSDictionary *> *sections; // {title, rows: [{name, note}]}
+@property (nonatomic, strong) NSArray<NSDictionary *> *sections; // {title, rows: [{name, email, tag}]}
 @property (nonatomic, copy) NSString *footer;
 @end
 
@@ -369,23 +440,25 @@ static NSString *SWPeopleLine(NSDictionary *info) {
     [super viewDidLoad];
     self.title = SWAlbumName(self.album);
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
-    self.tableView.rowHeight = 56;
+    self.tableView.rowHeight = 60;
     NSDictionary *info = SWAlbumPeople(self.album);
     NSMutableArray *sections = [NSMutableArray array];
     if (!info) {
         self.footer = @"This album isn't in Photos yet, so it has no members.";
     } else {
-        NSString *owner = [info[@"mine"] boolValue] ? @"You" : (info[@"owner"] ?: @"Someone else");
-        [sections addObject:@{@"title": @"Owner", @"rows": @[@{@"name": owner}]}];
-        NSMutableArray *members = [NSMutableArray array], *invited = [NSMutableArray array], *left = [NSMutableArray array];
-        if (![info[@"mine"] boolValue]) [members addObject:@{@"name": @"You"}];
-        for (NSString *n in info[@"people"]) {
-            if ([n hasSuffix:@" (invited)"]) [invited addObject:@{@"name": [n substringToIndex:n.length - 10]}];
-            else if ([n hasSuffix:@" (left)"]) [left addObject:@{@"name": [n substringToIndex:n.length - 7]}];
-            else [members addObject:@{@"name": n}];
+        NSMutableArray *rows = [NSMutableArray array], *left = [NSMutableArray array];
+        BOOL mine = [info[@"mine"] boolValue];
+        NSMutableDictionary *owner = [@{@"name": mine ? @"You" : (info[@"owner"] ?: @"Owner"), @"tag": @"Owner"} mutableCopy];
+        if (info[@"ownerEmail"]) owner[@"email"] = info[@"ownerEmail"];
+        [rows addObject:owner];
+        if (!mine) [rows addObject:@{@"name": @"You"}];
+        for (NSDictionary *pp in info[@"people"]) {
+            NSMutableDictionary *r = [pp mutableCopy];
+            if ([pp[@"state"] isEqualToString:@"left"]) { [left addObject:r]; continue; }
+            if ([pp[@"state"] isEqualToString:@"invited"]) r[@"tag"] = @"Invited";
+            [rows addObject:r];
         }
-        if (members.count) [sections addObject:@{@"title": [NSString stringWithFormat:@"Members · %lu", (unsigned long)members.count], @"rows": members}];
-        if (invited.count) [sections addObject:@{@"title": @"Invited, not joined yet", @"rows": invited}];
+        [sections addObject:@{@"title": [NSString stringWithFormat:@"Participants · %lu", (unsigned long)rows.count], @"rows": rows}];
         if (left.count) [sections addObject:@{@"title": @"Left or declined", @"rows": left}];
         NSMutableArray *notes = [NSMutableArray array];
         if (!info[@"people"]) [notes addObject:@"iOS didn't share the member list for this album. In Photos, open the album and tap the person icon."];
@@ -407,34 +480,26 @@ static NSString *SWPeopleLine(NSDictionary *info) {
     return sec == MAX(1, (NSInteger)self.sections.count) - 1 ? self.footer : nil;
 }
 
-static UIImage *SWInitialsImage(NSString *name, CGFloat side) {
-    NSMutableString *ini = [NSMutableString string];
-    for (NSString *w in [name componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet]) {
-        if (w.length && ini.length < 2 && [NSCharacterSet.letterCharacterSet characterIsMember:[w characterAtIndex:0]])
-            [ini appendString:[[w substringToIndex:1] uppercaseString]];
-    }
-    NSArray *tones = @[SWHex(0x7A8FB0), SWHex(0x8FA88A), SWHex(0xB0907A), SWHex(0x9A85B0), SWHex(0x7AA6A6), SWHex(0xB07A8E)];
-    UIColor *bg = tones[(NSUInteger)labs((long)name.hash) % tones.count];
-    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
-    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [bg setFill];
-        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, side, side)] fill];
-        NSString *t = ini.length ? ini : @"?";
-        NSDictionary *at = @{NSFontAttributeName: [UIFont systemFontOfSize:side * 0.4 weight:UIFontWeightSemibold],
-                             NSForegroundColorAttributeName: UIColor.whiteColor};
-        CGSize ts = [t sizeWithAttributes:at];
-        [t drawAtPoint:CGPointMake((side - ts.width) / 2, (side - ts.height) / 2) withAttributes:at];
-    }];
-}
-
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
-    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"p"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"p"];
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"p"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"p"];
     NSDictionary *row = self.sections[ip.section][@"rows"][ip.row];
     cell.textLabel.text = row[@"name"];
-    cell.imageView.image = SWInitialsImage(row[@"name"], 36);
+    cell.textLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
+    cell.detailTextLabel.text = row[@"email"];
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.imageView.image = SWInitialsImage(row[@"name"], 38);
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     BOOL faded = [self.sections[ip.section][@"title"] hasPrefix:@"Left"];
     cell.textLabel.textColor = faded ? UIColor.secondaryLabelColor : UIColor.labelColor;
+    UILabel *tag = nil;
+    if (row[@"tag"]) {
+        tag = [UILabel new];
+        tag.text = row[@"tag"];
+        tag.font = [UIFont systemFontOfSize:15];
+        tag.textColor = UIColor.secondaryLabelColor;
+        [tag sizeToFit];
+    }
+    cell.accessoryView = tag;
     return cell;
 }
 @end
@@ -454,11 +519,10 @@ static void SWShowPeople(UIViewController *vc, NSString *album) {
     [vc presentViewController:nav animated:YES completion:nil];
 }
 
-// Debug aid for the iPad: when Documents/sweep-probe-request exists in Sweep's own folder, write
-// what Sweep can see about each shared album to Documents/sweep-probe.txt. Does nothing otherwise.
+// Writes Documents/sweep-probe.txt: what Sweep can see about each shared album. Field names and
+// counts only, never names or emails, so it's safe to pull off the phone for debugging.
 static void SWProbeIfAsked(void) {
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    if (![NSFileManager.defaultManager fileExistsAtPath:[docs stringByAppendingPathComponent:@"sweep-probe-request"]]) return;
     NSMutableString *out = [NSMutableString string];
     PHFetchResult<PHAssetCollection *> *r = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum
         subtype:PHAssetCollectionSubtypeAlbumCloudShared options:nil];
@@ -468,7 +532,9 @@ static void SWProbeIfAsked(void) {
         NSMutableString *t = [NSMutableString string];
         NSDictionary *info = SWAlbumPeopleTrace(c.localizedTitle, t);
         NSArray *people = info[@"people"];
-        [out appendFormat:@"album%lu:%@ people=%@\n  line=%@\n", (unsigned long)i++, t, people ? @(people.count) : @"nil", SWPeopleLine(info)];
+        NSUInteger withEmail = 0;
+        for (NSDictionary *pp in people) if (pp[@"email"]) withEmail++;
+        [out appendFormat:@"album%lu:%@ people=%@ withEmail=%lu\n", (unsigned long)i++, t, people ? @(people.count) : @"nil", (unsigned long)withEmail];
     }
     [out writeToFile:[docs stringByAppendingPathComponent:@"sweep-probe.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
@@ -1577,6 +1643,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) UILabel *infoLabel, *typeLabel;
 @property (nonatomic, strong) UILabel *deleteStamp, *keepStamp, *shareStamp, *laterStamp;
+@property (nonatomic, strong) UIButton *sendButton; // share sheet, top right
 @property (nonatomic, strong) UIImageView *muteIcon;
 @property (nonatomic, strong) UIView *mediaClip; // rounded container for the video / Live Photo
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
@@ -1658,6 +1725,14 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 
         _infoLabel = [self pillLabel:15];
         _typeLabel = [self pillLabel:13];
+        _sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_sendButton setImage:[UIImage systemImageNamed:@"square.and.arrow.up" withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
+        _sendButton.tintColor = UIColor.whiteColor;
+        _sendButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+        _sendButton.layer.cornerRadius = 18;
+        _sendButton.accessibilityLabel = @"Share";
+        [self addSubview:_sendButton];
 
         _muteIcon = [UIImageView new];
         _muteIcon.contentMode = UIViewContentModeCenter;
@@ -1709,14 +1784,17 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     [CATransaction commit];
     self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:22].CGPath;
 
-    CGSize s = [self.infoLabel sizeThatFits:CGSizeMake(B.width - 100, 40)];
-    CGFloat w = MIN(s.width + 24, B.width - 100), h = s.height + 12;
+    self.infoLabel.numberOfLines = 2;
+    CGSize s = [self.infoLabel sizeThatFits:CGSizeMake(B.width - 60, 80)];
+    CGFloat w = MIN(s.width + 28, B.width - 40), h = s.height + 12;
     self.infoLabel.frame = CGRectMake((B.width - w) / 2, B.height - h - 16, w, h);
-    self.infoLabel.layer.cornerRadius = h / 2;
+    self.infoLabel.layer.cornerRadius = MIN(h / 2, 16);
 
     CGSize ts = [self.typeLabel sizeThatFits:CGSizeMake(B.width - 40, 30)];
     CGFloat th = ts.height + 10;
     self.typeLabel.frame = CGRectMake(14, 14, ts.width + 20, th);
+    self.sendButton.frame = CGRectMake(B.width - 14 - 36, 12, 36, 36);
+    [self bringSubviewToFront:self.sendButton];
     self.typeLabel.layer.cornerRadius = th / 2;
 
     CGFloat seekY = B.height - h - 16 - 10 - 34;
@@ -1732,15 +1810,15 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     }
     self.keepStamp.center = CGPointMake(28 + self.keepStamp.bounds.size.width / 2, 76);
     self.deleteStamp.center = CGPointMake(B.width - 28 - self.deleteStamp.bounds.size.width / 2, 76);
-    self.shareStamp.center = CGPointMake(B.width / 2, seekY - 20 - self.shareStamp.bounds.size.height / 2);
-    self.laterStamp.center = CGPointMake(B.width / 2, 76);
+    self.laterStamp.center = CGPointMake(B.width / 2, seekY - 20 - self.laterStamp.bounds.size.height / 2);
+    self.shareStamp.center = CGPointMake(B.width / 2, 76);
 }
 
 - (void)setDrag:(CGPoint)d {
     BOOL up = d.y < 0 && fabs(d.y) > fabs(d.x);
     BOOL down = d.y > 0 && fabs(d.y) > fabs(d.x);
-    self.shareStamp.alpha = up ? MAX(0, MIN(1, -d.y / 90.0)) : 0;
-    self.laterStamp.alpha = down ? MAX(0, MIN(1, d.y / 90.0)) : 0;
+    self.laterStamp.alpha = up ? MAX(0, MIN(1, -d.y / 90.0)) : 0;
+    self.shareStamp.alpha = down ? MAX(0, MIN(1, d.y / 90.0)) : 0;
     self.keepStamp.alpha = up || down ? 0 : MAX(0, MIN(1, d.x / 90.0));
     self.deleteStamp.alpha = up || down ? 0 : MAX(0, MIN(1, -d.x / 90.0));
 }
@@ -1883,7 +1961,7 @@ static NSString *SWClock(double t) {
         NSString *base = self.infoLabel.text;
         SWPlaceFor(asset, ^(NSString *place) {
             if (!place.length || w.asset != asset) return;
-            w.infoLabel.text = base.length ? [NSString stringWithFormat:@"%@  ·  %@", base, place] : place;
+            w.infoLabel.text = base.length ? [NSString stringWithFormat:@"%@\n%@", base, place] : place;
             w.infoLabel.hidden = NO;
             [w setNeedsLayout];
         });
@@ -3084,7 +3162,6 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 @property (nonatomic, strong) UIButton *deleteButton, *undoButton, *shareButton, *keepButton;
 @property (nonatomic, strong) UIStackView *quickBar;
 @property (nonatomic, strong) NSArray<UIButton *> *quickButtons;
-@property (nonatomic, strong) UIButton *sendButton;
 @property (nonatomic, strong) UIPanGestureRecognizer *panGR;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<PHAsset *> *> *albumCache;
 @property (nonatomic) CGRect cardRect;
@@ -3137,7 +3214,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.buttons.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.buttons];
 
-    // One-tap drops into the last two albums used with swipe up.
+    // One-tap drops into the last two albums used with swipe down.
     NSMutableArray<UIButton *> *quick = [NSMutableArray array];
     for (NSInteger i = 0; i < 2; i++) {
         UIButton *b = SWMakePill(@"person.2.fill", UIColor.secondarySystemBackgroundColor);
@@ -3199,21 +3276,9 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.panGR = pan;
     [self.view addGestureRecognizer:pan];
 
-    // Share as you go (Messages, AirDrop...); the photo stays where it is.
-    self.sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.sendButton setImage:[UIImage systemImageNamed:@"square.and.arrow.up" withConfiguration:
-        [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
-    self.sendButton.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    self.sendButton.layer.cornerRadius = 19;
-    self.sendButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.sendButton addTarget:self action:@selector(sendTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.sendButton];
-    [NSLayoutConstraint activateConstraints:@[
-        [self.sendButton.centerYAnchor constraintEqualToAnchor:self.statusLabel.centerYAnchor constant:2],
-        [self.sendButton.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-14],
-        [self.sendButton.widthAnchor constraintEqualToConstant:38],
-        [self.sendButton.heightAnchor constraintEqualToConstant:38],
-    ]];
+    // Share as you go (Messages, AirDrop...) from the button on the photo; the photo stays where it is.
+    for (SWCardView *c in @[self.topCard, self.backCard])
+        [c.sendButton addTarget:self action:@selector(sendTapped) forControlEvents:UIControlEventTouchUpInside];
 
     // Swipe-up tray: the photo hovers small at the top, album buckets rise from the bottom.
     self.dim = [UIControl new];
@@ -3298,7 +3363,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 
 - (void)sendTapped {
     if (!self.topCard.asset || self.animating || self.picking) return;
-    SWShareAssets(@[self.topCard.asset], self, self.sendButton);
+    SWShareAssets(@[self.topCard.asset], self, self.topCard.sendButton);
 }
 
 // Photos in a shared album, cached while the tray is up.
@@ -3541,8 +3606,8 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             BOOL ended = g.state == UIGestureRecognizerStateEnded;
             BOOL vertical = t.y < 0 && fabs(t.y) > fabs(t.x);
             BOOL downward = t.y > 0 && fabs(t.y) > fabs(t.x);
-            if (ended && vertical && (t.y < -110 || v.y < -900)) { [self commit:SWActionShare]; break; }
-            if (ended && downward && (t.y > 110 || v.y > 900)) { [self skip]; break; }
+            if (ended && vertical && (t.y < -110 || v.y < -900)) { [self skip]; break; }
+            if (ended && downward && (t.y > 110 || v.y > 900)) { [self commit:SWActionShare]; break; }
             if (ended && !vertical && !downward && (t.x > 120 || v.x > 900)) { [self commit:SWActionKeep]; break; }
             if (ended && !vertical && !downward && (t.x < -120 || v.x < -900)) { [self commit:SWActionDelete]; break; }
             [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0 options:0 animations:^{
@@ -3561,8 +3626,8 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     switch (action) {
         case SWActionDelete: return CGPointMake(c.x - w * 1.3, c.y + 40);
         case SWActionKeep: return CGPointMake(c.x + w * 1.3, c.y + 40);
-        case SWActionShare: return CGPointMake(c.x, c.y - h * 1.2);
-        case SWActionSkip: return CGPointMake(c.x, c.y + h * 1.2);
+        case SWActionShare: return CGPointMake(c.x, c.y + h * 1.2);
+        case SWActionSkip: return CGPointMake(c.x, c.y - h * 1.2);
     }
     return c;
 }
@@ -3612,7 +3677,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
     self.animating = YES;
     SWCardView *gone = self.topCard;
-    [gone setDrag:CGPointMake(0, 200)];
+    [gone setDrag:CGPointMake(0, -200)];
     [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
         gone.center = [self offscreenFor:SWActionSkip];
         self.backCard.transform = CGAffineTransformIdentity;
@@ -3771,7 +3836,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 - (void)buildBuckets {
     self.albumCache = nil;
     for (UIView *v in self.trayScroll.subviews.copy) if ([v isKindOfClass:SWBucket.class]) [v removeFromSuperview];
-    for (UIView *v in self.tray.subviews.copy) if ([v isKindOfClass:SWBucket.class] || v.tag == 7301 || v.tag == 7302) [v removeFromSuperview];
+    for (UIView *v in self.tray.contentView.subviews.copy) if ([v isKindOfClass:SWBucket.class] || v.tag == 7301 || v.tag == 7302) [v removeFromSuperview];
     // Every shared album in one row, most recently used first; scroll for the rest.
     NSArray<NSString *> *albums = SWStore.shared.albumChoices;
     self.trayTitle.text = @"Drop it into an album";
@@ -3795,14 +3860,14 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
         btn.layer.cornerRadius = 15;
         btn.tag = 7302;
         [btn addTarget:self action:isNew ? @selector(pinnedNew) : @selector(pinnedSearch) forControlEvents:UIControlEventTouchUpInside];
-        [self.tray addSubview:btn];
+        [self.tray.contentView addSubview:btn];
         SWBucket *ghost = [self addBucket:isNew ? SWBucketNew : SWBucketMore album:nil x:0];
         [ghost removeFromSuperview];
         ghost.frame = CGRectMake(CGRectGetMidX(btn.frame) - 38, -20, 76, 114);
         ghost.alpha = 0.01;
         ghost.userInteractionEnabled = NO;
         ghost.tag = isNew ? 7310 : 7311;
-        [self.tray addSubview:ghost];
+        [self.tray.contentView addSubview:ghost];
         bx -= 8;
     }
     self.trayTitle.frame = CGRectMake(16, 12, MAX(80, bx - 24), 20);
@@ -3811,11 +3876,11 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     SWBucket *hid = [self addBucket:SWBucketAlbum album:SWHiddenKey x:0];
     [hid removeFromSuperview];
     hid.frame = CGRectMake(W0 - 76 - 14, CGRectGetMinY(self.trayScroll.frame) + 14, 76, 114);
-    [self.tray addSubview:hid];
+    [self.tray.contentView addSubview:hid];
     UIView *divider = [[UIView alloc] initWithFrame:CGRectMake(W0 - 76 - 24, CGRectGetMinY(self.trayScroll.frame) + 22, 1, 60)];
     divider.backgroundColor = UIColor.separatorColor;
     divider.tag = 7301;
-    [self.tray addSubview:divider];
+    [self.tray.contentView addSubview:divider];
     self.trayScroll.contentSize = CGSizeMake(x, 134);
     // Center the row when it doesn't fill the width.
     CGFloat W = self.trayScroll.bounds.size.width;
@@ -3930,8 +3995,8 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [self presentViewController:nav animated:YES completion:nil];
 }
 
-- (void)pinnedNew { SWBucket *b = (SWBucket *)[self.tray viewWithTag:7310]; if (b) [self bucketTapped:b]; }
-- (void)pinnedSearch { SWBucket *b = (SWBucket *)[self.tray viewWithTag:7311]; if (b) [self bucketTapped:b]; }
+- (void)pinnedNew { SWBucket *b = (SWBucket *)[self.tray.contentView viewWithTag:7310]; if (b) [self bucketTapped:b]; }
+- (void)pinnedSearch { SWBucket *b = (SWBucket *)[self.tray.contentView viewWithTag:7311]; if (b) [self bucketTapped:b]; }
 
 - (void)bucketTapped:(SWBucket *)b {
     if (!self.picking || self.animating) return;
@@ -5102,8 +5167,8 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
         r.kind = SWRowMonth;
         r.monthStart = m[@"start"];
         r.monthEnd = m[@"end"];
-        r.title = [[mf stringFromDate:r.monthStart] uppercaseString];
-        r.colors = @[palette[i % palette.count]];
+        r.title = [[mf stringFromDate:r.monthStart] lowercaseString];
+        r.colors = @[palette[i % palette.count], palette[(i + 1) % palette.count]];
         r.textColor = SWHex(0x1C1C1E);
         r.detailColorOverride = YES;
         NSUInteger left = [m[@"left"] unsignedIntegerValue], total = [m[@"total"] unsignedIntegerValue];
@@ -5385,50 +5450,55 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 //   See kept       – what you kept here; pick any to sort again
 //   Redo month     – months: every decision in the month goes back in the pile
 //   Keep the rest  – months: keep everything you haven't sorted, so the month is done
+// A swipe action drawn as its own rounded tile (icon over a word), floating on the background.
+static UIImage *SWActionTile(NSString *symbol, NSString *title, UIColor *color) {
+    CGSize S = CGSizeMake(74, 68);
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:S];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [color setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(3, 0, S.width - 6, S.height) cornerRadius:14] fill];
+        UIImage *icon = [[UIImage systemImageNamed:symbol withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold]] imageWithTintColor:UIColor.whiteColor];
+        [icon drawAtPoint:CGPointMake((S.width - icon.size.width) / 2, 13)];
+        NSDictionary *at = @{NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold],
+                             NSForegroundColorAttributeName: UIColor.whiteColor};
+        CGSize ts = [title sizeWithAttributes:at];
+        [title drawAtPoint:CGPointMake((S.width - ts.width) / 2, S.height - ts.height - 11) withAttributes:at];
+    }];
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+static UIContextualAction *SWTileAction(UITableView *tv, NSString *symbol, NSString *title, UIColor *color, NSString *label,
+                                        void (^go)(void)) {
+    UIContextualAction *a = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:nil
+        handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) { go(); done(YES); }];
+    a.image = SWActionTile(symbol, title, color);
+    a.backgroundColor = tv.backgroundColor ?: UIColor.systemBackgroundColor;
+    a.accessibilityLabel = label;
+    return a;
+}
+
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
     SWRow *row = self.rows[ip.row];
     if (row.kind == SWRowOnThisDay) return nil; // On This Day already shows kept photos
     __weak typeof(self) w = self;
     NSMutableArray<UIContextualAction *> *actions = [NSMutableArray array];
 
-    if (row.kind == SWRowRecents) {
-        UIContextualAction *browse = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-            title:@"Browse" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) { [w openCameraRoll]; done(YES); }];
-        browse.backgroundColor = [UIColor colorWithWhite:0.55 alpha:1];
-        [actions addObject:browse];
-    }
-    UIContextualAction *see = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-        title:row.keptCount ? [NSString stringWithFormat:@"See kept\n(%@)", SWFormatCount(row.keptCount)] : @"Nothing\nkept"
-        handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
-        if (row.keptCount) {
-            SWKeptViewController *k = [SWKeptViewController new];
-            if (row.kind == SWRowMonth) { k.from = row.monthStart; k.to = row.monthEnd; }
-            if (row.kind == SWRowDuplicates) k.onlyIDs = [NSSet setWithArray:[NSUserDefaults.standardUserDefaults arrayForKey:@"dupIDs"] ?: @[]];
-            [w.navigationController pushViewController:k animated:YES];
-        }
-        done(YES);
-    }];
-    see.backgroundColor = row.keptCount ? [UIColor colorWithWhite:0.40 alpha:1] : [UIColor colorWithWhite:0.70 alpha:1];
-    [actions addObject:see];
-
-    if (row.kind == SWRowMonth && row.total > row.leftCount) {
-        UIContextualAction *over = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-            title:@"Redo\nmonth" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
-            [w startOverMonth:row];
-            done(YES);
-        }];
-        over.backgroundColor = [UIColor colorWithWhite:0.28 alpha:1];
-        [actions addObject:over];
-    }
-    if (row.kind == SWRowMonth && row.leftCount > 0) {
-        UIContextualAction *rest = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-            title:@"Keep the\nrest" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
-            [w keepRestOfMonth:row];
-            done(YES);
-        }];
-        rest.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1];
-        [actions addObject:rest];
-    }
+    // Listed right to left as they appear: the first one sits next to the row.
+    if (row.kind == SWRowRecents)
+        [actions addObject:SWTileAction(tv, @"square.grid.2x2", @"Browse", SWHex(0x6F8FB3), @"Browse camera roll", ^{ [w openCameraRoll]; })];
+    NSString *keptTitle = row.keptCount ? [NSString stringWithFormat:@"Kept %@", SWFormatCount(row.keptCount)] : @"None kept";
+    [actions addObject:SWTileAction(tv, @"checkmark.circle", keptTitle, row.keptCount ? SWHex(0x6E9C84) : SWHex(0xA3A3A8), @"See kept photos", ^{
+        if (!row.keptCount) return;
+        SWKeptViewController *k = [SWKeptViewController new];
+        if (row.kind == SWRowMonth) { k.from = row.monthStart; k.to = row.monthEnd; }
+        if (row.kind == SWRowDuplicates) k.onlyIDs = [NSSet setWithArray:[NSUserDefaults.standardUserDefaults arrayForKey:@"dupIDs"] ?: @[]];
+        [w.navigationController pushViewController:k animated:YES];
+    })];
+    if (row.kind == SWRowMonth && row.total > row.leftCount)
+        [actions addObject:SWTileAction(tv, @"arrow.counterclockwise", @"Redo", SWHex(0xC0895E), @"Sort this month again", ^{ [w startOverMonth:row]; })];
+    if (row.kind == SWRowMonth && row.leftCount > 0)
+        [actions addObject:SWTileAction(tv, @"tray.and.arrow.down", @"Keep rest", SWHex(0x8A80B5), @"Keep the rest of this month", ^{ [w keepRestOfMonth:row]; })];
     UISwipeActionsConfiguration *cfg = [UISwipeActionsConfiguration configurationWithActions:actions];
     cfg.performsFirstActionWithFullSwipe = NO;
     return cfg;
@@ -5586,7 +5656,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
                     if (dc.month == t.month && dc.day == t.day && dc.year < t.year) {
                         [q addObject:a];
                         NSInteger y = t.year - dc.year;
-                        captions[a.localIdentifier] = y == 1 ? @"1 year ago" : [NSString stringWithFormat:@"%ld years ago", (long)y];
+                        captions[a.localIdentifier] = y == 1 ? @"1 yr ago" : [NSString stringWithFormat:@"%ld yrs ago", (long)y];
                     }
                 }];
                 return @{@"queue": q, @"captions": captions};
@@ -5633,11 +5703,89 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 @property (nonatomic, strong) UIWindow *window;
 @end
 
+#pragma mark - Self-test (for checking a build without a Mac)
+
+@interface SWSwipeViewController (SelfTest)
+- (void)openTray;
+- (void)cancelPick;
+- (void)skip;
+- (void)undo;
+@end
+
+static NSString *SWDocs(NSString *name) {
+    return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:name];
+}
+
+static void SWLogLine(NSString *line) {
+    NSString *path = SWDocs(@"selftest/log.txt");
+    NSString *old = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    [[old stringByAppendingFormat:@"%@ %@\n", [NSDate date], line] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static void SWExceptionHandler(NSException *e) {
+    NSString *text = [NSString stringWithFormat:@"%@\n%@: %@\n%@\n", [NSDate date], e.name, e.reason,
+                      [e.callStackSymbols componentsJoinedByString:@"\n"]];
+    [text writeToFile:SWDocs(@"sweep-exception.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static void SWShot(UIWindow *win, NSString *name) {
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:win.bounds];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [win drawViewHierarchyInRect:win.bounds afterScreenUpdates:YES];
+    }];
+    [UIImageJPEGRepresentation(img, 0.7) writeToFile:SWDocs([NSString stringWithFormat:@"selftest/%@.jpg", name]) atomically:YES];
+    SWLogLine([@"shot " stringByAppendingString:name]);
+}
+
+// When Documents/sweep-selftest exists: open each screen in turn and save a screenshot of it to
+// Documents/selftest. Decisions made during the run are undone so nothing in the library changes.
+static void SWSelfTestIfAsked(UIWindow *win) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:SWDocs(@"sweep-selftest")]) return;
+    [fm removeItemAtPath:SWDocs(@"sweep-selftest") error:nil];
+    [fm removeItemAtPath:SWDocs(@"selftest") error:nil];
+    [fm createDirectoryAtPath:SWDocs(@"selftest") withIntermediateDirectories:YES attributes:nil error:nil];
+    UINavigationController *nav = (UINavigationController *)win.rootViewController;
+    SWHomeViewController *home = (SWHomeViewController *)nav.viewControllers.firstObject;
+    NSString *shared = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum
+        subtype:PHAssetCollectionSubtypeAlbumCloudShared options:nil].firstObject.localizedTitle;
+
+    NSArray *steps = @[
+        ^{ [nav popToRootViewControllerAnimated:NO]; },
+        ^{ SWShot(win, @"01-home"); [nav pushViewController:[SWLibraryViewController new] animated:NO]; },
+        ^{ SWShot(win, @"02-library"); [nav popToRootViewControllerAnimated:NO];
+           [home.table setContentOffset:CGPointMake(0, 300) animated:NO]; },
+        ^{ SWShot(win, @"03-home-scrolled"); [home.table setContentOffset:CGPointZero animated:NO];
+           [home tableView:home.table didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]]; },
+        ^{ SWShot(win, @"04-swipe"); },
+        ^{ SWSwipeViewController *sv = (SWSwipeViewController *)nav.topViewController;
+           if ([sv isKindOfClass:SWSwipeViewController.class]) [sv openTray]; },
+        ^{ SWShot(win, @"05-tray"); SWSwipeViewController *sv = (SWSwipeViewController *)nav.topViewController;
+           if ([sv isKindOfClass:SWSwipeViewController.class]) [sv cancelPick]; },
+        ^{ SWSwipeViewController *sv = (SWSwipeViewController *)nav.topViewController;
+           if ([sv isKindOfClass:SWSwipeViewController.class]) [sv skip]; },
+        ^{ SWShot(win, @"06-after-skip"); SWSwipeViewController *sv = (SWSwipeViewController *)nav.topViewController;
+           if ([sv isKindOfClass:SWSwipeViewController.class]) [sv undo]; },
+        ^{ SWShot(win, @"07-after-undo"); if (shared) SWShowPeople(nav.topViewController, shared); },
+        ^{ SWShot(win, @"08-members"); [nav.topViewController dismissViewControllerAnimated:NO completion:nil];
+           [nav popToRootViewControllerAnimated:NO]; },
+        ^{ SWLogLine(@"done"); },
+    ];
+    SWLogLine(@"start");
+    for (NSUInteger i = 0; i < steps.count; i++) {
+        dispatch_block_t step = steps[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((1 + i * 2.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            @try { step(); } @catch (NSException *e) { SWLogLine([NSString stringWithFormat:@"step %lu threw %@: %@", (unsigned long)i, e.name, e.reason]); }
+        });
+    }
+}
+
 @implementation SWAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[SWHomeViewController new]];
     self.window.rootViewController = nav;
+    NSSetUncaughtExceptionHandler(&SWExceptionHandler);
     self.window.tintColor = UIColor.systemIndigoColor;
     [self.window makeKeyAndVisible];
     return YES;
@@ -5645,6 +5793,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 
 - (void)applicationDidBecomeActive:(UIApplication *)app {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ SWProbeIfAsked(); });
+    SWSelfTestIfAsked(self.window);
 }
 @end
 
