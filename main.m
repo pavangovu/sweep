@@ -15,7 +15,7 @@
 #import <CoreLocation/CoreLocation.h>
 #import <objc/message.h>
 
-typedef NS_ENUM(NSInteger, SWAction) { SWActionDelete = 0, SWActionKeep = 1, SWActionShare = 2 };
+typedef NS_ENUM(NSInteger, SWAction) { SWActionDelete = 0, SWActionKeep = 1, SWActionShare = 2, SWActionSkip = 3 };
 
 // The Hidden album lives in the same queue as shared albums, under a key no real album can have.
 static NSString *const SWHiddenKey = @"\u2063hidden";
@@ -1576,7 +1576,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 @property (nonatomic, strong, nullable) PHAsset *asset;
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) UILabel *infoLabel, *typeLabel;
-@property (nonatomic, strong) UILabel *deleteStamp, *keepStamp, *shareStamp;
+@property (nonatomic, strong) UILabel *deleteStamp, *keepStamp, *shareStamp, *laterStamp;
 @property (nonatomic, strong) UIImageView *muteIcon;
 @property (nonatomic, strong) UIView *mediaClip; // rounded container for the video / Live Photo
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
@@ -1692,6 +1692,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
         _keepStamp = [self stampWithText:@"KEEP" color:UIColor.systemGreenColor angle:-0.25];
         _deleteStamp = [self stampWithText:@"DELETE" color:UIColor.systemRedColor angle:0.25];
         _shareStamp = [self stampWithText:@"ALBUM" color:UIColor.systemBlueColor angle:0];
+        _laterStamp = [self stampWithText:@"LATER" color:UIColor.systemGrayColor angle:0];
     }
     return self;
 }
@@ -1725,20 +1726,23 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     self.seekSlider.frame = CGRectMake(12, 0, self.seekBar.bounds.size.width - 12 - tw - 4, 34);
     self.seekTime.frame = CGRectMake(self.seekBar.bounds.size.width - tw - 12, 0, tw, 34);
 
-    for (UILabel *l in @[self.keepStamp, self.deleteStamp, self.shareStamp]) {
+    for (UILabel *l in @[self.keepStamp, self.deleteStamp, self.shareStamp, self.laterStamp]) {
         CGSize ls = [l sizeThatFits:CGSizeMake(400, 80)];
         l.bounds = CGRectMake(0, 0, ls.width + 28, ls.height + 12);
     }
     self.keepStamp.center = CGPointMake(28 + self.keepStamp.bounds.size.width / 2, 76);
     self.deleteStamp.center = CGPointMake(B.width - 28 - self.deleteStamp.bounds.size.width / 2, 76);
     self.shareStamp.center = CGPointMake(B.width / 2, seekY - 20 - self.shareStamp.bounds.size.height / 2);
+    self.laterStamp.center = CGPointMake(B.width / 2, 76);
 }
 
 - (void)setDrag:(CGPoint)d {
     BOOL up = d.y < 0 && fabs(d.y) > fabs(d.x);
+    BOOL down = d.y > 0 && fabs(d.y) > fabs(d.x);
     self.shareStamp.alpha = up ? MAX(0, MIN(1, -d.y / 90.0)) : 0;
-    self.keepStamp.alpha = up ? 0 : MAX(0, MIN(1, d.x / 90.0));
-    self.deleteStamp.alpha = up ? 0 : MAX(0, MIN(1, -d.x / 90.0));
+    self.laterStamp.alpha = down ? MAX(0, MIN(1, d.y / 90.0)) : 0;
+    self.keepStamp.alpha = up || down ? 0 : MAX(0, MIN(1, d.x / 90.0));
+    self.deleteStamp.alpha = up || down ? 0 : MAX(0, MIN(1, -d.x / 90.0));
 }
 
 - (void)updateMuteIcon {
@@ -3523,10 +3527,10 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
         case UIGestureRecognizerStateBegan:
         case UIGestureRecognizerStateChanged: {
             self.dragging = YES;
-            self.topCard.center = CGPointMake(c0.x + t.x, c0.y + (t.y < 0 ? t.y : t.y * 0.35));
+            self.topCard.center = CGPointMake(c0.x + t.x, c0.y + t.y);
             self.topCard.transform = CGAffineTransformMakeRotation(t.x / 700.0);
             [self.topCard setDrag:t];
-            CGFloat p = MIN(1, MAX(fabs(t.x), -t.y) / 150.0);
+            CGFloat p = MIN(1, MAX(fabs(t.x), fabs(t.y)) / 150.0);
             self.backCard.transform = CGAffineTransformMakeScale(0.94 + 0.06 * p, 0.94 + 0.06 * p);
             break;
         }
@@ -3536,9 +3540,11 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             CGPoint v = [g velocityInView:self.view];
             BOOL ended = g.state == UIGestureRecognizerStateEnded;
             BOOL vertical = t.y < 0 && fabs(t.y) > fabs(t.x);
+            BOOL downward = t.y > 0 && fabs(t.y) > fabs(t.x);
             if (ended && vertical && (t.y < -110 || v.y < -900)) { [self commit:SWActionShare]; break; }
-            if (ended && !vertical && (t.x > 120 || v.x > 900)) { [self commit:SWActionKeep]; break; }
-            if (ended && !vertical && (t.x < -120 || v.x < -900)) { [self commit:SWActionDelete]; break; }
+            if (ended && downward && (t.y > 110 || v.y > 900)) { [self skip]; break; }
+            if (ended && !vertical && !downward && (t.x > 120 || v.x > 900)) { [self commit:SWActionKeep]; break; }
+            if (ended && !vertical && !downward && (t.x < -120 || v.x < -900)) { [self commit:SWActionDelete]; break; }
             [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0 options:0 animations:^{
                 [self placeCard:self.topCard back:NO];
                 self.backCard.transform = CGAffineTransformMakeScale(0.94, 0.94);
@@ -3556,6 +3562,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
         case SWActionDelete: return CGPointMake(c.x - w * 1.3, c.y + 40);
         case SWActionKeep: return CGPointMake(c.x + w * 1.3, c.y + 40);
         case SWActionShare: return CGPointMake(c.x, c.y - h * 1.2);
+        case SWActionSkip: return CGPointMake(c.x, c.y + h * 1.2);
     }
     return c;
 }
@@ -3596,6 +3603,30 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.topCard.active = YES;
     self.animating = NO;
     [self refreshUI];
+}
+
+// Swipe down: decide later. Nothing is saved; the photo goes to the back of this pile.
+- (void)skip {
+    PHAsset *a = self.topCard.asset;
+    if (!a || self.animating || self.picking) return;
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    self.animating = YES;
+    SWCardView *gone = self.topCard;
+    [gone setDrag:CGPointMake(0, 200)];
+    [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+        gone.center = [self offscreenFor:SWActionSkip];
+        self.backCard.transform = CGAffineTransformIdentity;
+    } completion:^(BOOL finished) {
+        NSMutableArray *q = [self.queue mutableCopy];
+        if (self.index < (NSInteger)q.count) {
+            [q removeObjectAtIndex:self.index];
+            [q addObject:a];
+        }
+        self.queue = q;
+        [self.history addObject:@{@"id": a.localIdentifier, @"action": @(SWActionSkip)}];
+        self.index -= 1; // advanceAfter steps forward onto the photo that moved up into this spot
+        [self advanceAfter:gone];
+    }];
 }
 
 - (void)commit:(SWAction)action {
@@ -3952,6 +3983,18 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [self.history removeLastObject];
     SWStore *s = SWStore.shared;
     NSString *ident = h[@"id"];
+    if ([h[@"action"] integerValue] == SWActionSkip) {
+        NSMutableArray *q = [self.queue mutableCopy];
+        NSUInteger at = [q indexOfObjectWithOptions:NSEnumerationReverse passingTest:^BOOL(PHAsset *x, NSUInteger i, BOOL *stop) {
+            return [x.localIdentifier isEqualToString:ident];
+        }];
+        if (at == NSNotFound) { [self refreshUI]; return; }
+        PHAsset *back = q[at];
+        [q removeObjectAtIndex:at];
+        [q insertObject:back atIndex:MIN((NSUInteger)self.index, q.count)];
+        self.queue = q;
+        self.index += 1; // the shared step below goes back one, onto the returned photo
+    }
     [s.trash removeObject:ident];
     [s.kept removeObject:ident];
     [s unqueue:ident];
