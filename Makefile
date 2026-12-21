@@ -6,6 +6,6 @@ APPLICATION_NAME = Sweep
 
 Sweep_FILES = main.m
 Sweep_CFLAGS = -fobjc-arc
-Sweep_FRAMEWORKS = UIKit Foundation Photos PhotosUI AVFoundation CoreData
+Sweep_FRAMEWORKS = UIKit Foundation Photos PhotosUI AVFoundation CoreData CoreLocation
 
 include $(THEOS_MAKE_PATH)/application.mk

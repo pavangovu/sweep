@@ -12,6 +12,7 @@
 #import <PhotosUI/PhotosUI.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreData/CoreData.h>
+#import <CoreLocation/CoreLocation.h>
 #import <objc/message.h>
 
 typedef NS_ENUM(NSInteger, SWAction) { SWActionDelete = 0, SWActionKeep = 1, SWActionShare = 2 };
@@ -429,6 +430,7 @@ static NSDictionary *SWAlbumDates(NSString *album) {
 // Full look inside an album (defined further down).
 @interface SWAlbumBrowserViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate>
 @property (nonatomic, copy) NSString *album;
+@property (nonatomic) BOOL cameraRoll; // your whole library instead of an album
 @property (nonatomic, copy) dispatch_block_t onChoose; // shows a "Drop it here" button when set
 @end
 
@@ -1241,22 +1243,76 @@ static NSArray<NSDictionary *> *SWAlbumHashesW(NSString *album, BOOL warming) { 
 }
 static NSArray<NSDictionary *> *SWAlbumHashes(NSString *album) { return SWAlbumHashesW(album, NO); }
 
-// The closest-looking item in the album, if it's close enough to be the same picture.
+// 24x24 colour pixels of a photo, for a closer second look than the fingerprint.
+static BOOL SWTinyPixels(PHAsset *a, uint8_t *out /* 24*24*4 */) {
+    PHImageRequestOptions *o = [PHImageRequestOptions new];
+    o.synchronous = YES;
+    o.deliveryMode = PHImageRequestOptionsDeliveryModeFastFormat;
+    o.resizeMode = PHImageRequestOptionsResizeModeFast;
+    o.networkAccessAllowed = NO;
+    __block UIImage *img = nil;
+    [PHImageManager.defaultManager requestImageForAsset:a targetSize:CGSizeMake(96, 96)
+        contentMode:PHImageContentModeAspectFill options:o resultHandler:^(UIImage *res, NSDictionary *info) { img = res; }];
+    if (!img.CGImage) return NO;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(out, 24, 24, 8, 24 * 4, cs, kCGImageAlphaNoneSkipLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NO;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    // Centre-crop to a square, like the fingerprint does.
+    CGFloat w = CGImageGetWidth(img.CGImage), h = CGImageGetHeight(img.CGImage), side = MIN(w, h);
+    CGImageRef sq = CGImageCreateWithImageInRect(img.CGImage, CGRectMake((w - side) / 2, (h - side) / 2, side, side));
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 24, 24), sq ?: img.CGImage);
+    if (sq) CGImageRelease(sq);
+    CGContextRelease(ctx);
+    return YES;
+}
+
+// Same picture? The shapes must line up closely (correlation of brightness) and the colours must match.
+// Re-saved shared-album copies pass easily; similar shots of the same scene usually don't.
+static BOOL SWSameLook(PHAsset *a, PHAsset *b) {
+    uint8_t pa[24 * 24 * 4], pb[24 * 24 * 4];
+    if (!SWTinyPixels(a, pa) || !SWTinyPixels(b, pb)) return NO;
+    const int N = 24 * 24;
+    double ga[N], gb[N], ma = 0, mb = 0, colour = 0;
+    for (int i = 0; i < N; i++) {
+        const uint8_t *x = pa + i * 4, *y = pb + i * 4;
+        ga[i] = 0.299 * x[0] + 0.587 * x[1] + 0.114 * x[2];
+        gb[i] = 0.299 * y[0] + 0.587 * y[1] + 0.114 * y[2];
+        ma += ga[i]; mb += gb[i];
+        colour += (fabs((double)x[0] - y[0]) + fabs((double)x[1] - y[1]) + fabs((double)x[2] - y[2])) / 3;
+    }
+    ma /= N; mb /= N; colour /= N;
+    double sab = 0, saa = 0, sbb = 0;
+    for (int i = 0; i < N; i++) {
+        double da = ga[i] - ma, db = gb[i] - mb;
+        sab += da * db; saa += da * da; sbb += db * db;
+    }
+    double corr = (saa > 0 && sbb > 0) ? sab / sqrt(saa * sbb) : (fabs(ma - mb) < 8 ? 1 : 0);
+    return corr > 0.95 && colour < 16;
+}
+
+// The closest-looking item in the album, if it really is the same picture.
 static PHAsset *SWLooksLikeIn(PHAsset *p, NSString *album) { // SWHashQueue only
     NSNumber *ph = SWHashAsset(p);
     if (ph.longLongValue < 0) return nil;
     double ratio = p.pixelHeight ? (double)p.pixelWidth / p.pixelHeight : 0;
-    NSString *best = nil;
-    int bestDist = 64;
+    // Fingerprint first (fast), then a closer look at the few nearest ones.
+    NSMutableArray<NSDictionary *> *near = [NSMutableArray array];
     for (NSDictionary *e in SWAlbumHashes(album)) {
         if ([e[@"t"] integerValue] != p.mediaType) continue;
         double r = [e[@"r"] doubleValue];
         if (ratio > 0 && r > 0 && fabs(r - ratio) / ratio > 0.03) continue;
         int d = __builtin_popcountll((uint64_t)(ph.longLongValue ^ [e[@"h"] longLongValue]));
-        if (d < bestDist) { bestDist = d; best = e[@"id"]; }
+        if (d <= 5) [near addObject:@{@"id": e[@"id"], @"d": @(d)}];
     }
-    if (!best || bestDist > 5) return nil;
-    return [PHAsset fetchAssetsWithLocalIdentifiers:@[best] options:nil].firstObject;
+    [near sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) { return [x[@"d"] compare:y[@"d"]]; }];
+    if (near.count > 4) [near removeObjectsInRange:NSMakeRange(4, near.count - 4)];
+    for (NSDictionary *e in near) {
+        PHAsset *c = [PHAsset fetchAssetsWithLocalIdentifiers:@[e[@"id"]] options:nil].firstObject;
+        if (c && SWSameLook(p, c)) return c;
+    }
+    return nil;
 }
 
 // Looks for this photo in a shared album: first the same capture moment, then the same look.
@@ -1449,6 +1505,32 @@ static NSAttributedString *SWThumbBadge(PHAsset *a) {
 #pragma mark - Card
 
 static BOOL SWMuted = YES; // videos start muted; tapping a video flips this for the session
+
+// A short place name ("Brooklyn, NY" / "Paris, France") for a photo's location. Calls back on main.
+static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
+    static NSCache<NSString *, NSString *> *cache;
+    static CLGeocoder *geo;
+    if (!cache) { cache = [NSCache new]; geo = [CLGeocoder new]; }
+    NSString *key = a.localIdentifier;
+    NSString *hit = [cache objectForKey:key];
+    if (hit) { done(hit); return; }
+    CLLocation *loc = a.location;
+    if (!loc) { done(nil); return; }
+    if (geo.isGeocoding) [geo cancelGeocode];
+    [geo reverseGeocodeLocation:loc completionHandler:^(NSArray<CLPlacemark *> *marks, NSError *err) {
+        CLPlacemark *m = marks.firstObject;
+        if (!m) { done(nil); return; }
+        NSString *here = NSLocale.currentLocale.countryCode;
+        NSString *town = m.locality ?: m.subAdministrativeArea ?: m.name;
+        NSString *wider = [m.ISOcountryCode isEqualToString:here] ? m.administrativeArea : m.country;
+        NSMutableArray *bits = [NSMutableArray array];
+        if (town.length) [bits addObject:town];
+        if (wider.length && ![wider isEqualToString:town]) [bits addObject:wider];
+        NSString *place = [bits componentsJoinedByString:@", "];
+        if (place.length) [cache setObject:place forKey:key];
+        done(place);
+    }];
+}
 
 @interface SWCardView : UIView
 @property (nonatomic, strong, nullable) PHAsset *asset;
@@ -1751,6 +1833,17 @@ static NSString *SWClock(double t) {
     if (caption.length) [parts addObject:caption];
     self.infoLabel.text = [parts componentsJoinedByString:@"  ·  "];
     self.infoLabel.hidden = parts.count == 0;
+    // Where it was taken, looked up once per photo and added to the date line.
+    if (asset.location) {
+        __weak typeof(self) w = self;
+        NSString *base = self.infoLabel.text;
+        SWPlaceFor(asset, ^(NSString *place) {
+            if (!place.length || w.asset != asset) return;
+            w.infoLabel.text = base.length ? [NSString stringWithFormat:@"%@  ·  %@", base, place] : place;
+            w.infoLabel.hidden = NO;
+            [w setNeedsLayout];
+        });
+    }
 
     NSString *symbol = nil, *name = nil;
     SWTypeInfo(asset, &symbol, &name);
@@ -1980,7 +2073,7 @@ static NSString *SWClock(double t) {
     self.deleteButton.alpha = n > 0 ? 1 : 0.4;
 }
 
-- (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section { return self.assets.count; }
+- (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section { return (NSInteger)[self.assets count]; }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)cv cellForItemAtIndexPath:(NSIndexPath *)ip {
     SWThumbCell *cell = [cv dequeueReusableCellWithReuseIdentifier:@"t" forIndexPath:ip];
@@ -2226,7 +2319,7 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
 @interface SWAlbumBrowserViewController ()
 @property (nonatomic, strong) UICollectionView *collectionView;
 @property (nonatomic, strong) UICollectionViewFlowLayout *layout;
-@property (nonatomic, strong) NSArray<PHAsset *> *assets;
+@property (nonatomic, strong) id assets; // NSArray or PHFetchResult of PHAsset
 @property (nonatomic, strong) NSSet<NSString *> *waiting;
 @end
 
@@ -2234,12 +2327,12 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = SWAlbumName(self.album);
+    self.title = self.cameraRoll ? @"Camera Roll" : SWAlbumName(self.album);
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     if (self.navigationController.viewControllers.firstObject == self)
         self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(close)];
-    if (![self.album isEqualToString:SWHiddenKey])
+    if (!self.cameraRoll && ![self.album isEqualToString:SWHiddenKey])
         self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"person.2"]
             style:UIBarButtonItemStylePlain target:self action:@selector(people)];
 
@@ -2267,6 +2360,19 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
         self.collectionView.contentInset = UIEdgeInsetsMake(0, 0, 72, 0);
     }
 
+    if (self.cameraRoll) {
+        NSSet *trash = [NSSet setWithArray:SWStore.shared.trash.array];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            PHFetchResult<PHAsset *> *all = SWFetch(NO, nil); // newest first
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.assets = all;
+                self.waiting = trash;
+                self.navigationItem.prompt = SWPlural(all.count, @"item");
+                [self.collectionView reloadData];
+            });
+        });
+        return;
+    }
     NSString *album = self.album;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableArray<PHAsset *> *list = [NSMutableArray array];
@@ -2311,7 +2417,7 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
 - (void)people { SWShowPeople(self, self.album); }
 - (void)choose { if (self.onChoose) self.onChoose(); }
 
-- (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section { return self.assets.count; }
+- (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section { return (NSInteger)[self.assets count]; }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)cv cellForItemAtIndexPath:(NSIndexPath *)ip {
     SWThumbCell *cell = [cv dequeueReusableCellWithReuseIdentifier:@"t" forIndexPath:ip];
@@ -2319,7 +2425,7 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
     cell.assetID = a.localIdentifier;
     cell.imageView.image = nil;
     cell.badge.attributedText = SWThumbBadge(a);
-    cell.albumTag.text = [self.waiting containsObject:a.localIdentifier] ? @"Waiting" : nil;
+    cell.albumTag.text = [self.waiting containsObject:a.localIdentifier] ? (self.cameraRoll ? @"To delete" : @"Waiting") : nil;
     [cell setNeedsLayout];
     SWLoadThumb(a, cell.imageView, self.layout.itemSize.width);
     return cell;
@@ -2732,6 +2838,7 @@ typedef NS_ENUM(NSInteger, SWBucketKind) { SWBucketAlbum, SWBucketNew, SWBucketM
 @property (nonatomic, copy) NSString *album;
 @property (nonatomic, strong) UIImageView *thumb;
 @property (nonatomic, strong) UILabel *nameLabel, *countLabel, *dateLabel;
+@property (nonatomic) BOOL filled; // thumbnail, dates and copy check loaded
 @end
 
 @implementation SWBucket
@@ -2990,6 +3097,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [self.view addSubview:self.hoverDate];
 
     self.trayScroll = [UIScrollView new];
+    self.trayScroll.delegate = (id<UIScrollViewDelegate>)self;
     self.trayScroll.showsHorizontalScrollIndicator = NO;
     self.trayScroll.alwaysBounceHorizontal = YES;
     self.trayScroll.clipsToBounds = NO;
@@ -3415,6 +3523,27 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     } else if (kind == SWBucketAlbum) {
         b.nameLabel.text = album;
         [b setCount:SWStore.shared.albums[album].count];
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(bucketHeld:)];
+        [b addGestureRecognizer:lp];
+        b.thumb.contentMode = UIViewContentModeCenter;
+        b.thumb.image = [UIImage systemImageNamed:@"person.2.fill" withConfiguration:
+                         [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightSemibold]];
+    } else {
+        b.nameLabel.text = kind == SWBucketNew ? @"New" : @"Search";
+        b.thumb.contentMode = UIViewContentModeCenter;
+        b.thumb.image = [UIImage systemImageNamed:kind == SWBucketNew ? @"plus" : @"magnifyingglass" withConfiguration:
+                         [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightSemibold]];
+    }
+    [self.trayScroll addSubview:b];
+    return b;
+}
+
+// The slower parts of an album bucket, done only once it scrolls into view.
+- (void)fillBucket:(SWBucket *)b {
+    if (b.filled || b.kind != SWBucketAlbum || [b.album isEqualToString:SWHiddenKey]) return;
+    b.filled = YES;
+    NSString *album = b.album;
+    {
         // Typical date of what's in the album; green when it's close to this photo's date.
         NSDate *median = SWAlbumDates(album)[@"median"];
         NSDate *photo = self.topCard.asset.creationDate;
@@ -3436,8 +3565,6 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             b.dateLabel.textColor = close ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
             b.dateLabel.font = [UIFont systemFontOfSize:11 weight:close ? UIFontWeightBold : UIFontWeightMedium];
         }
-        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(bucketHeld:)];
-        [b addGestureRecognizer:lp];
         PHAsset *thumb = SWBucketThumbAsset(album);
         if (thumb) {
             PHImageRequestOptions *o = [PHImageRequestOptions new];
@@ -3450,30 +3577,29 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
                     dispatch_block_t apply = ^{ if (img) { wb.thumb.contentMode = UIViewContentModeScaleAspectFill; wb.thumb.image = img; } };
                     if (NSThread.isMainThread) apply(); else dispatch_async(dispatch_get_main_queue(), apply);
                 }];
-        } else {
-            b.thumb.contentMode = UIViewContentModeCenter;
-            b.thumb.image = [UIImage systemImageNamed:@"person.2.fill" withConfiguration:
-                             [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightSemibold]];
         }
-    } else {
-        b.nameLabel.text = kind == SWBucketNew ? @"New" : @"More";
-        b.thumb.contentMode = UIViewContentModeCenter;
-        b.thumb.image = [UIImage systemImageNamed:kind == SWBucketNew ? @"plus" : @"ellipsis" withConfiguration:
-                         [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightSemibold]];
     }
-    [self.trayScroll addSubview:b];
-    return b;
+}
+
+- (void)fillVisibleBuckets {
+    CGRect seen = CGRectInset(self.trayScroll.bounds, -200, 0); // a little ahead of the scroll
+    for (UIView *v in self.trayScroll.subviews)
+        if ([v isKindOfClass:SWBucket.class] && CGRectIntersectsRect(v.frame, seen)) [self fillBucket:(SWBucket *)v];
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)sv {
+    if (sv == self.trayScroll) [self fillVisibleBuckets];
 }
 
 - (void)buildBuckets {
     self.albumCache = nil;
     for (UIView *v in self.trayScroll.subviews.copy) if ([v isKindOfClass:SWBucket.class]) [v removeFromSuperview];
+    // Every shared album in one row, most recently used first; scroll for the rest.
     NSArray<NSString *> *albums = SWStore.shared.albumChoices;
-    NSArray<NSString *> *shown = albums.count > 5 ? [albums subarrayWithRange:NSMakeRange(0, 5)] : albums;
-    self.trayTitle.text = @"Drop it into an album  ·  hold one to look inside";
+    self.trayTitle.text = @"Drop it into an album  ·  scroll for more  ·  hold to look inside";
     CGFloat x = 18;
-    for (NSString *name in shown) { [self addBucket:SWBucketAlbum album:name x:x]; x += 76 + 16; }
-    if (albums.count > shown.count) { [self addBucket:SWBucketMore album:nil x:x]; x += 76 + 16; }
+    for (NSString *name in albums) { [self addBucket:SWBucketAlbum album:name x:x]; x += 76 + 16; }
+    if (albums.count > 6) { [self addBucket:SWBucketMore album:nil x:x]; x += 76 + 16; }
     [self addBucket:SWBucketNew album:nil x:x]; x += 76 + 16;
     [self addBucket:SWBucketAlbum album:SWHiddenKey x:x]; x += 76 + 18;
     self.trayScroll.contentSize = CGSizeMake(x, 134);
@@ -3482,6 +3608,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     CGFloat inset = MAX(0, (W - x) / 2);
     self.trayScroll.contentInset = UIEdgeInsetsMake(0, inset, 0, 0);
     self.trayScroll.contentOffset = CGPointMake(-inset, 0);
+    [self fillVisibleBuckets];
 }
 
 - (void)openTray {
@@ -4127,7 +4254,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     NSUInteger n = sel.count;
     [self reload];
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%@ back in the pile", SWPlural(n, @"photo")]
-        message:@"They'll come up again in Recents, Random and their month." preferredStyle:UIAlertControllerStyleAlert];
+        message:@"They'll come up again in Camera Roll, Random and their month." preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];
 }
@@ -4141,7 +4268,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     if (!CGSizeEqualToSize(self.layout.itemSize, CGSizeMake(side, side))) self.layout.itemSize = CGSizeMake(side, side);
 }
 
-- (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section { return self.assets.count; }
+- (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section { return (NSInteger)[self.assets count]; }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)cv cellForItemAtIndexPath:(NSIndexPath *)ip {
     SWThumbCell *cell = [cv dequeueReusableCellWithReuseIdentifier:@"t" forIndexPath:ip];
@@ -4518,37 +4645,32 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 }
 
 - (void)configure:(SWRow *)row {
-    NSMutableArray *cg = [NSMutableArray array];
-    // Finished months fade back so what's left stands out.
-    for (UIColor *__strong c in row.colors) {
-        if (row.done) {
-            // Same hue, lights off: desaturated and dark.
-            CGFloat h, sat, b, a;
-            [c getHue:&h saturation:&sat brightness:&b alpha:&a];
-            c = [UIColor colorWithHue:h saturation:sat * 0.35 brightness:MIN(b, 0.42) alpha:1];
-        }
-        [cg addObject:(id)c.CGColor];
-    }
-    if (cg.count == 1) [cg addObject:cg[0]];
+    // One calm style for every row. Rows with something left are "lit" (raised card, full-strength text);
+    // finished rows go flat and dim.
+    UIColor *card = row.done ? UIColor.systemBackgroundColor : UIColor.secondarySystemBackgroundColor;
+    CGColorRef cg = [card resolvedColorWithTraitCollection:self.traitCollection].CGColor;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.gradient.colors = cg;
+    self.gradient.colors = @[(__bridge id)cg, (__bridge id)cg];
+    self.gradient.cornerRadius = 14;
+    self.gradient.masksToBounds = YES;
+    self.gradient.borderWidth = row.done ? 1 : 0;
+    self.gradient.borderColor = [UIColor.separatorColor resolvedColorWithTraitCollection:self.traitCollection].CGColor;
     [CATransaction commit];
 
     self.titleLabel.text = row.title;
-    self.titleLabel.textColor = row.done ? UIColor.whiteColor : row.textColor;
-    self.titleLabel.font = row.lowercaseStyle ? [UIFont systemFontOfSize:40 weight:UIFontWeightBold]
-                                              : [UIFont systemFontOfSize:40 weight:UIFontWeightBlack];
+    self.titleLabel.textColor = UIColor.labelColor;
+    self.titleLabel.font = row.lowercaseStyle ? [UIFont systemFontOfSize:30 weight:UIFontWeightBold]
+                                              : [UIFont systemFontOfSize:30 weight:UIFontWeightHeavy];
     self.icon.image = row.symbol ? [UIImage systemImageNamed:row.symbol withConfiguration:
-                                    [UIImageSymbolConfiguration configurationWithPointSize:34 weight:UIImageSymbolWeightSemibold]] : nil;
+                                    [UIImageSymbolConfiguration configurationWithPointSize:24 weight:UIImageSymbolWeightMedium]] : nil;
     self.icon.hidden = row.symbol == nil;
+    self.icon.tintColor = UIColor.secondaryLabelColor;
     self.detailLabel2.text = row.detail;
-    self.detailLabel2.textColor = [row.textColor colorWithAlphaComponent:0.55];
-    // Finished rows go dark ("unlit"); rows with something left stay lit.
-    self.titleLabel.alpha = row.done ? 0.4 : 1;
-    self.icon.alpha = row.done ? 0.4 : 1;
-    self.detailLabel2.textColor = row.done ? [UIColor colorWithWhite:1 alpha:0.4] : [row.textColor colorWithAlphaComponent:0.75];
-    self.detailLabel2.font = [UIFont systemFontOfSize:row.done ? 17 : 22 weight:UIFontWeightBold];
+    self.titleLabel.alpha = row.done ? 0.35 : 1;
+    self.icon.alpha = row.done ? 0.35 : 1;
+    self.detailLabel2.textColor = row.done ? UIColor.tertiaryLabelColor : UIColor.secondaryLabelColor;
+    self.detailLabel2.font = [UIFont systemFontOfSize:row.done ? 15 : 20 weight:UIFontWeightSemibold];
     self.track.hidden = YES;
     self.badgeLabel.text = row.badge > 0 ? (row.badge > 999 ? @"999+" : SWFormatCount(row.badge)) : nil;
     self.badgeLabel.hidden = row.badge <= 0;
@@ -4560,12 +4682,12 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     CGRect b = self.contentView.bounds;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.gradient.frame = b;
+    self.gradient.frame = CGRectInset(b, 12 + self.safeAreaInsets.left, 4);
     [CATransaction commit];
-    CGFloat inset = 18 + self.safeAreaInsets.left;
-    CGFloat right = b.size.width - 18 - self.safeAreaInsets.right;
+    CGFloat inset = 28 + self.safeAreaInsets.left;
+    CGFloat right = b.size.width - 28 - self.safeAreaInsets.right;
     CGFloat iconW = self.icon.hidden ? 0 : 52;
-    self.icon.frame = CGRectMake(right - iconW, (b.size.height - 44) / 2, iconW, 44);
+    self.icon.frame = CGRectMake(right - iconW + 12, (b.size.height - 44) / 2, iconW - 12, 44);
     CGSize ds = [self.detailLabel2 sizeThatFits:CGSizeMake(200, 30)];
     CGFloat dRight = self.icon.hidden ? right : right - iconW - 12;
     self.detailLabel2.frame = CGRectMake(dRight - ds.width, (b.size.height - ds.height) / 2, ds.width, ds.height);
@@ -4604,17 +4726,22 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"Sweep";
     self.view.backgroundColor = UIColor.systemBackgroundColor;
-    self.navigationController.navigationBar.prefersLargeTitles = YES;
-    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
+    self.navigationController.navigationBar.prefersLargeTitles = NO;
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    self.navigationItem.backButtonDisplayMode = UINavigationItemBackButtonDisplayModeMinimal;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Review" style:UIBarButtonItemStyleDone target:self action:@selector(openReview)];
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] style:UIBarButtonItemStylePlain target:nil action:nil];
+    UIBarButtonItem *browse = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"square.grid.3x3"]
+        style:UIBarButtonItemStylePlain target:self action:@selector(openCameraRoll)];
+    browse.accessibilityLabel = @"Browse camera roll";
+    self.navigationItem.leftItemsSupplementBackButton = YES;
+    self.navigationItem.leftBarButtonItems = @[self.navigationItem.leftBarButtonItem, browse];
 
     self.table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
     self.table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.table.separatorStyle = UITableViewCellSeparatorStyleNone;
-    self.table.rowHeight = 88;
+    self.table.rowHeight = 76;
     self.table.dataSource = self;
     self.table.delegate = self;
     [self.table registerClass:SWRowCell.class forCellReuseIdentifier:@"row"];
@@ -4689,7 +4816,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 // counts: nil until the library has been scanned.
 - (NSArray<SWRow *> *)baseRowsWithCounts:(NSDictionary *)counts {
     NSMutableArray<SWRow *> *rows = [NSMutableArray array];
-    SWRow *recents = [self rowKind:SWRowRecents title:@"recents" symbol:@"tray.full.fill" colors:@[SWHex(0x12D69B), SWHex(0x1C5BD8)]];
+    SWRow *recents = [self rowKind:SWRowRecents title:@"camera roll" symbol:@"photo.on.rectangle" colors:@[SWHex(0x12D69B), SWHex(0x1C5BD8)]];
     NSUInteger leftAll = [counts[@"left"] unsignedIntegerValue];
     if (counts) {
         recents.detail = leftAll ? SWFormatCount(leftAll) : @"done";
@@ -4704,11 +4831,19 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     SWRow *otd = [self rowKind:SWRowOnThisDay title:@"on this day" symbol:@"calendar" colors:@[SWHex(0xFF8A00), SWHex(0xE2307E)]];
     if (counts) {
         NSUInteger n = [counts[@"onThisDay"] unsignedIntegerValue];
-        otd.detail = n ? SWFormatCount(n) : @"none today";
+        NSDate *day = counts[@"otdDay"];
+        otd.monthStart = day; // the day it's showing
+        if (day && ![NSCalendar.currentCalendar isDateInToday:day]) {
+            // Today's done: it has moved back to the latest day with photos left, and says which.
+            static NSDateFormatter *df;
+            if (!df) { df = [NSDateFormatter new]; df.dateFormat = @"MMM d"; }
+            otd.title = [NSString stringWithFormat:@"on %@", [[df stringFromDate:day] lowercaseString]];
+        }
+        otd.detail = n ? SWFormatCount(n) : @"all done";
         otd.done = n == 0;
     }
     [rows addObject:otd];
-    SWRow *dups = [self rowKind:SWRowDuplicates title:@"duplicates" symbol:@"photo.on.rectangle.angled" colors:@[SWHex(0xE8245A), SWHex(0xF4E45C)]];
+    SWRow *dups = [self rowKind:SWRowDuplicates title:@"duplicates" symbol:@"square.on.square" colors:@[SWHex(0xE8245A), SWHex(0xF4E45C)]];
     if (counts[@"dupLeft"]) {
         NSUInteger n = [counts[@"dupLeft"] unsignedIntegerValue];
         dups.detail = n ? SWFormatCount(n) : @"done";
@@ -4757,8 +4892,8 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSCalendar *cal = NSCalendar.currentCalendar;
         NSDate *now = [NSDate date];
-        NSDateComponents *today = [cal components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:now];
         NSDate *weekAgo = [now dateByAddingTimeInterval:-7 * 86400];
+        NSMutableDictionary<NSNumber *, NSNumber *> *dayLeft = [NSMutableDictionary dictionary]; // year*10000+month*100+day -> unsorted
         __block NSUInteger newThisWeek = 0, onThisDay = 0, totalAll = 0, leftAll = 0, keptAll = 0, dupLeft = 0, dupKept = 0;
         NSMutableArray<NSMutableDictionary *> *months = [NSMutableArray array];
         __block NSInteger lastKey = -1;
@@ -4771,7 +4906,10 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
             BOOL unsorted = !trashed && ![kept containsObject:ident];
             if (unsorted && [d compare:weekAgo] == NSOrderedDescending) newThisWeek++;
             NSDateComponents *c = [cal components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:d];
-            if (!trashed && c.month == today.month && c.day == today.day && c.year < today.year) onThisDay++;
+            if (unsorted) {
+                NSNumber *dk = @(c.year * 10000 + c.month * 100 + c.day);
+                dayLeft[dk] = @([dayLeft[dk] unsignedIntegerValue] + 1);
+            }
             NSInteger key = c.year * 100 + c.month;
             if (key != lastKey) {
                 lastKey = key;
@@ -4801,9 +4939,20 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
             byKey[m[@"key"]] = m;
             [merged addObject:m];
         }
+        // The latest day (today, then back a day at a time, up to a year) with unsorted photos from earlier years.
+        NSDate *otdDay = nil;
+        NSDate *startToday = [cal startOfDayForDate:now];
+        for (NSInteger back = 0; back <= 366 && !otdDay; back++) {
+            NSDate *day = [cal dateByAddingUnit:NSCalendarUnitDay value:-back toDate:startToday options:0];
+            NSDateComponents *dc = [cal components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:day];
+            NSUInteger n = 0;
+            for (NSInteger y = dc.year - 1; y >= dc.year - 60; y--) n += [dayLeft[@(y * 10000 + dc.month * 100 + dc.day)] unsignedIntegerValue];
+            if (n) { otdDay = day; onThisDay = n; }
+        }
         NSMutableDictionary *counts = [@{@"newThisWeek": @(newThisWeek), @"onThisDay": @(onThisDay), @"months": merged,
                                  @"total": @(totalAll), @"left": @(leftAll), @"keptAll": @(keptAll)} mutableCopy];
         if (dupIDs) { counts[@"dupLeft"] = @(dupLeft); counts[@"dupKept"] = @(dupKept); }
+        if (otdDay) counts[@"otdDay"] = otdDay;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (token != self.refreshToken) return;
             self.rows = [self baseRowsWithCounts:counts];
@@ -4932,7 +5081,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     self.headerTrack.clipsToBounds = YES;
     [self.header addSubview:self.headerTrack];
     self.headerFill = [UIView new];
-    self.headerFill.backgroundColor = UIColor.systemGreenColor;
+    self.headerFill.backgroundColor = UIColor.labelColor;
     self.headerFill.layer.cornerRadius = 4;
     [self.headerTrack addSubview:self.headerFill];
     self.table.tableHeaderView = self.header;
@@ -4991,18 +5140,25 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     return cell;
 }
 
-// Swipe a category left (like Mail):
-//   Kept        – see what you kept here and pick any to sort again
-//   Start over  – months: every decision in the month goes back in the pile
-//   Keep rest   – months: keep everything you haven't sorted, so the month is done
+// Swipe a category left (like Mail), words only:
+//   Browse         – camera roll: just look through everything
+//   See kept       – what you kept here; pick any to sort again
+//   Redo month     – months: every decision in the month goes back in the pile
+//   Keep the rest  – months: keep everything you haven't sorted, so the month is done
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
     SWRow *row = self.rows[ip.row];
     if (row.kind == SWRowOnThisDay) return nil; // On This Day already shows kept photos
     __weak typeof(self) w = self;
     NSMutableArray<UIContextualAction *> *actions = [NSMutableArray array];
 
+    if (row.kind == SWRowRecents) {
+        UIContextualAction *browse = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+            title:@"Browse" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) { [w openCameraRoll]; done(YES); }];
+        browse.backgroundColor = [UIColor colorWithWhite:0.55 alpha:1];
+        [actions addObject:browse];
+    }
     UIContextualAction *see = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-        title:row.keptCount ? [NSString stringWithFormat:@"Kept\n%@", SWFormatCount(row.keptCount)] : @"None kept"
+        title:row.keptCount ? [NSString stringWithFormat:@"See kept\n(%@)", SWFormatCount(row.keptCount)] : @"Nothing\nkept"
         handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
         if (row.keptCount) {
             SWKeptViewController *k = [SWKeptViewController new];
@@ -5012,33 +5168,36 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
         }
         done(YES);
     }];
-    see.backgroundColor = row.keptCount ? UIColor.systemGreenColor : UIColor.systemGrayColor;
-    see.image = [UIImage systemImageNamed:@"checkmark.circle"];
+    see.backgroundColor = row.keptCount ? [UIColor colorWithWhite:0.40 alpha:1] : [UIColor colorWithWhite:0.70 alpha:1];
     [actions addObject:see];
 
     if (row.kind == SWRowMonth && row.total > row.leftCount) {
         UIContextualAction *over = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-            title:@"Start over" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+            title:@"Redo\nmonth" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
             [w startOverMonth:row];
             done(YES);
         }];
-        over.backgroundColor = UIColor.systemOrangeColor;
-        over.image = [UIImage systemImageNamed:@"arrow.counterclockwise"];
+        over.backgroundColor = [UIColor colorWithWhite:0.28 alpha:1];
         [actions addObject:over];
     }
     if (row.kind == SWRowMonth && row.leftCount > 0) {
         UIContextualAction *rest = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-            title:@"Keep rest" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+            title:@"Keep the\nrest" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
             [w keepRestOfMonth:row];
             done(YES);
         }];
-        rest.backgroundColor = UIColor.systemTealColor;
-        rest.image = [UIImage systemImageNamed:@"checkmark.circle.badge.questionmark"] ?: [UIImage systemImageNamed:@"checkmark"];
+        rest.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1];
         [actions addObject:rest];
     }
     UISwipeActionsConfiguration *cfg = [UISwipeActionsConfiguration configurationWithActions:actions];
     cfg.performsFirstActionWithFullSwipe = NO;
     return cfg;
+}
+
+- (void)openCameraRoll {
+    SWAlbumBrowserViewController *b = [SWAlbumBrowserViewController new];
+    b.cameraRoll = YES;
+    [self.navigationController pushViewController:b animated:YES];
 }
 
 - (NSArray<PHAsset *> *)assetsInMonth:(SWRow *)row {
@@ -5143,7 +5302,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     SWCategory *c = [SWCategory new];
     switch (row.kind) {
         case SWRowRecents:
-            c.title = @"Recents";
+            c.title = @"Camera Roll";
             c.build = ^NSDictionary *(NSSet *kept, NSSet *trash, void (^progress)(NSString *)) {
                 NSMutableArray *q = [NSMutableArray array];
                 [SWFetch(NO, nil) enumerateObjectsUsingBlock:^(PHAsset *a, NSUInteger i, BOOL *stop) {
@@ -5163,13 +5322,18 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
                 return @{@"queue": q};
             };
             break;
-        case SWRowOnThisDay:
-            c.title = @"On This Day";
+        case SWRowOnThisDay: {
+            // Today, or (once today is done) the latest earlier day that still has photos to sort.
+            NSDate *day = row.monthStart ?: [NSDate date];
+            BOOL isToday = [NSCalendar.currentCalendar isDateInToday:day];
+            static NSDateFormatter *tf;
+            if (!tf) { tf = [NSDateFormatter new]; tf.dateFormat = @"MMMM d"; }
+            c.title = isToday ? @"On This Day" : [NSString stringWithFormat:@"On %@", [tf stringFromDate:day]];
             c.emptyText = @"Nothing from this day in past years.";
             // Includes photos you kept before: it's about memories, not just unsorted photos.
             c.build = ^NSDictionary *(NSSet *kept, NSSet *trash, void (^progress)(NSString *)) {
                 NSCalendar *cal = NSCalendar.currentCalendar;
-                NSDateComponents *t = [cal components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:[NSDate date]];
+                NSDateComponents *t = [cal components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:day];
                 NSMutableArray *q = [NSMutableArray array];
                 NSMutableDictionary *captions = [NSMutableDictionary dictionary];
                 [SWFetch(NO, nil) enumerateObjectsUsingBlock:^(PHAsset *a, NSUInteger i, BOOL *stop) {
@@ -5184,6 +5348,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
                 return @{@"queue": q, @"captions": captions};
             };
             break;
+        }
         case SWRowDuplicates:
             c.title = @"Duplicates";
             c.emptyText = @"No duplicates or near-duplicates found.";
