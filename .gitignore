@@ -1,0 +1,8 @@
+# Build output (built on the iPad, copied back)
+Sweep.ipa
+Payload/
+.theos/
+packages/
+obj/
+*.backup
+main.before.m
