@@ -1960,22 +1960,30 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     [CATransaction commit];
     self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:22].CGPath;
 
+    // Where the photo actually shows inside the card (it's letterboxed to fit).
+    CGRect R = self.bounds;
+    if (self.asset.pixelWidth > 0 && self.asset.pixelHeight > 0) {
+        CGRect fit = AVMakeRectWithAspectRatioInsideRect(CGSizeMake(self.asset.pixelWidth, self.asset.pixelHeight), self.bounds);
+        if (fit.size.height >= 180 && fit.size.width >= 180) R = CGRectIntegral(fit);
+    }
+    CGFloat L = CGRectGetMinX(R), T = CGRectGetMinY(R), RW = R.size.width, Bot = CGRectGetMaxY(R);
+
     self.infoLabel.numberOfLines = 2;
-    CGSize s = [self.infoLabel sizeThatFits:CGSizeMake(B.width - 60, 80)];
-    CGFloat w = MIN(s.width + 28, B.width - 40), h = s.height + 12;
-    self.infoLabel.frame = CGRectMake((B.width - w) / 2, B.height - h - 16, w, h);
+    CGSize s = [self.infoLabel sizeThatFits:CGSizeMake(RW - 44, 80)];
+    CGFloat w = MIN(s.width + 28, RW - 24), h = s.height + 12;
+    self.infoLabel.frame = CGRectMake(L + (RW - w) / 2, Bot - h - 12, w, h);
     self.infoLabel.layer.cornerRadius = MIN(h / 2, 16);
 
-    CGSize ts = [self.typeLabel sizeThatFits:CGSizeMake(B.width - 40, 30)];
+    CGSize ts = [self.typeLabel sizeThatFits:CGSizeMake(RW - 80, 30)];
     CGFloat th = ts.height + 10;
-    self.typeLabel.frame = CGRectMake(14, 14, ts.width + 20, th);
-    self.sendButton.frame = CGRectMake(B.width - 14 - 36, 12, 36, 36);
+    self.typeLabel.frame = CGRectMake(L + 12, T + 12, ts.width + 20, th);
+    self.sendButton.frame = CGRectMake(L + RW - 12 - 36, T + 10, 36, 36);
     [self bringSubviewToFront:self.sendButton];
     self.typeLabel.layer.cornerRadius = th / 2;
 
-    CGFloat seekY = B.height - h - 16 - 10 - 34;
-    self.muteIcon.frame = CGRectMake(B.width - 34 - 14, seekY, 34, 34);
-    self.seekBar.frame = CGRectMake(14, seekY, B.width - 28 - 34 - 8, 34);
+    CGFloat seekY = Bot - h - 12 - 10 - 34;
+    self.muteIcon.frame = CGRectMake(L + RW - 34 - 12, seekY, 34, 34);
+    self.seekBar.frame = CGRectMake(L + 12, seekY, RW - 24 - 34 - 8, 34);
     CGFloat tw = 84;
     self.seekSlider.frame = CGRectMake(12, 0, self.seekBar.bounds.size.width - 12 - tw - 4, 34);
     self.seekTime.frame = CGRectMake(self.seekBar.bounds.size.width - tw - 12, 0, tw, 34);
@@ -2021,11 +2029,6 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     if (!self.zoomed && self.zoomScroll.zoomScale <= 1.001) return;
     self.zoomed = NO;
     if (self.zoomEnded) self.zoomEnded();
-    void (^back)(void) = ^{
-        [self.zoomScroll setZoomScale:1 animated:NO];
-        self.zoomScroll.contentOffset = CGPointZero;
-        for (UIView *c in [self zoomChrome]) c.alpha = 1;
-    };
     void (^tidy)(BOOL) = ^(BOOL f) {
         if (self.zoomed) return;
         self.zoomScroll.clipsToBounds = YES;
@@ -2033,8 +2036,28 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
         self.imageView.backgroundColor = UIColor.blackColor;
         [self setNeedsLayout];
     };
-    if (!animated) { back(); tidy(YES); return; }
-    [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:back completion:tidy];
+    // Where the zoomed photo sits on screen right now, in the card's coordinates.
+    CGRect now = [self.zoomScroll convertRect:self.imageView.frame toView:self];
+    [self.zoomScroll setZoomScale:1 animated:NO];
+    self.zoomScroll.contentOffset = CGPointZero;
+    self.zoomScroll.frame = self.bounds;
+    self.imageView.frame = self.zoomScroll.bounds;
+    if (!animated || now.size.width < 1) {
+        for (UIView *c in [self zoomChrome]) c.alpha = 1;
+        tidy(YES);
+        return;
+    }
+    // Start the photo where it was, then let it settle into the card in one smooth motion.
+    CGRect home = self.imageView.frame;
+    CGFloat sc = now.size.width / home.size.width;
+    self.imageView.transform = CGAffineTransformMake(sc, 0, 0, sc, CGRectGetMidX(now) - CGRectGetMidX(home), CGRectGetMidY(now) - CGRectGetMidY(home));
+    [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.imageView.transform = CGAffineTransformIdentity;
+    } completion:^(BOOL f) {
+        tidy(f);
+        [UIView animateWithDuration:0.18 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 1; }];
+    }];
 }
 
 - (void)updateMuteIcon {
@@ -2160,6 +2183,7 @@ static NSString *SWClock(double t) {
     self.imageView.image = nil;
     [self setDrag:CGPointZero];
     if (self.zoomed || self.zoomScroll.zoomScale > 1.001) [self resetZoom:NO];
+    [self setNeedsLayout];
     self.hidden = (asset == nil);
     if (!asset) return;
 
@@ -3886,11 +3910,12 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
                 [wz placeCard:wc back:NO];
                 wz.backCard.transform = CGAffineTransformMakeScale(0.94, 0.94);
                 wz.zoomDim.alpha = 1;
+                wz.navigationController.navigationBar.alpha = 0; // nothing but the photo while zooming
             }];
             [wz.view insertSubview:wz.zoomDim belowSubview:wc];
         };
         c.zoomEnded = ^{
-            [UIView animateWithDuration:0.35 animations:^{ wz.zoomDim.alpha = 0; wc.layer.shadowOpacity = 0.22; }];
+            [UIView animateWithDuration:0.35 animations:^{ wz.zoomDim.alpha = 0; wc.layer.shadowOpacity = 0.22; wz.navigationController.navigationBar.alpha = 1; }];
         };
     }
     self.zoomDim = [[UIView alloc] initWithFrame:self.view.bounds];
@@ -4014,6 +4039,8 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [super viewWillDisappear:animated];
     self.topCard.active = NO;
     self.backCard.active = NO;
+    [self.topCard resetZoom:NO];
+    self.navigationController.navigationBar.alpha = 1;
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -4870,6 +4897,9 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.collectionView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.collectionView registerClass:SWDupCell.class forCellWithReuseIdentifier:@"d"];
     [self.view addSubview:self.collectionView];
+    UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(dupHeld:)];
+    hold.minimumPressDuration = 0.35;
+    [self.collectionView addGestureRecognizer:hold];
 
     self.statusLabel = [UILabel new];
     self.statusLabel.numberOfLines = 0;
@@ -5053,24 +5083,16 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [self updateButtons];
 }
 
-- (UIContextMenuConfiguration *)collectionView:(UICollectionView *)cv contextMenuConfigurationForItemAtIndexPath:(NSIndexPath *)ip point:(CGPoint)point {
-    PHAsset *a = [self group][ip.item];
-    __weak typeof(self) w = self;
-    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray *suggested) {
-        UIAction *look = [UIAction actionWithTitle:@"View full screen" image:[UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right"] identifier:nil handler:^(UIAction *x) {
-            SWPhotoViewer *v = [SWPhotoViewer new];
-            v.asset = a;
-            v.modalPresentationStyle = UIModalPresentationOverFullScreen;
-            v.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
-            [w presentViewController:v animated:YES completion:nil];
-        }];
-        UIAction *only = [UIAction actionWithTitle:@"Keep only this one" image:[UIImage systemImageNamed:@"checkmark.circle"] identifier:nil handler:^(UIAction *x) {
-            w.keep = [NSMutableSet setWithObject:a.localIdentifier];
-            [w.collectionView reloadData];
-            [w updateButtons];
-        }];
-        return [UIMenu menuWithTitle:@"" children:@[look, only]];
-    }];
+- (void)dupHeld:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    NSIndexPath *ip = [self.collectionView indexPathForItemAtPoint:[g locationInView:self.collectionView]];
+    if (!ip) return;
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    SWPhotoViewer *v = [SWPhotoViewer new];
+    v.asset = [self group][ip.item];
+    v.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    v.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    [self presentViewController:v animated:YES completion:nil];
 }
 
 // Records the choice for this set and moves on. Deletes go to Review like left swipes.
@@ -6163,9 +6185,17 @@ static UIContextualAction *SWTileAction(UITableView *tv, NSString *symbol, NSStr
 
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
     SWRow *row = self.rows[ip.row];
-    if (row.kind == SWRowOnThisDay) return nil; // On This Day already shows kept photos
     __weak typeof(self) w = self;
     NSMutableArray<UIContextualAction *> *actions = [NSMutableArray array];
+    if (row.kind == SWRowOnThisDay) {
+        [actions addObject:SWTileAction(tv, @"calendar", @"Pick day", SWHex(0xC0895E), @"Choose a day", ^{ [w pickOnThisDay:ip]; })];
+        if (row.monthStart && ![NSCalendar.currentCalendar isDateInToday:row.monthStart])
+            [actions addObject:SWTileAction(tv, @"sun.max", @"Today", SWHex(0x6F8FB3), @"Today's photos", ^{ [w openOnThisDay:[NSDate date] at:ip]; })];
+        [actions addObject:SWTileAction(tv, @"checkmark.circle", @"Kept", SWHex(0x6E9C84), @"Kept photos from this day", ^{ [w keptOnThisDay:row.monthStart ?: [NSDate date]]; })];
+        UISwipeActionsConfiguration *cfg = [UISwipeActionsConfiguration configurationWithActions:actions];
+        cfg.performsFirstActionWithFullSwipe = NO;
+        return cfg;
+    }
 
     // Listed right to left as they appear: the first one sits next to the row.
     if (row.kind == SWRowRecents)
@@ -6189,6 +6219,61 @@ static UIContextualAction *SWTileAction(UITableView *tv, NSString *symbol, NSStr
 
 - (void)openLibrary {
     [self.navigationController pushViewController:[SWLibraryViewController new] animated:YES];
+}
+
+- (void)openOnThisDay:(NSDate *)day at:(NSIndexPath *)ip {
+    if (ip.row >= (NSInteger)self.rows.count) return;
+    self.rows[ip.row].monthStart = day;
+    [self tableView:self.table didSelectRowAtIndexPath:ip];
+}
+
+- (void)pickOnThisDay:(NSIndexPath *)ip {
+    UIViewController *vc = [UIViewController new];
+    UIDatePicker *dp = [UIDatePicker new];
+    dp.datePickerMode = UIDatePickerModeDate;
+    if ([dp respondsToSelector:@selector(setPreferredDatePickerStyle:)]) dp.preferredDatePickerStyle = UIDatePickerStyleInline;
+    dp.maximumDate = [NSDate date];
+    dp.date = self.rows[ip.row].monthStart ?: [NSDate date];
+    dp.translatesAutoresizingMaskIntoConstraints = NO;
+    vc.view.backgroundColor = UIColor.systemBackgroundColor;
+    [vc.view addSubview:dp];
+    [NSLayoutConstraint activateConstraints:@[
+        [dp.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor constant:12],
+        [dp.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-12],
+        [dp.topAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.topAnchor constant:8],
+    ]];
+    vc.title = @"Pick a day";
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    __weak typeof(self) w = self;
+    __weak UIViewController *wvc = vc;
+    vc.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel primaryAction:
+        [UIAction actionWithTitle:@"" image:nil identifier:nil handler:^(UIAction *x) { [wvc dismissViewControllerAnimated:YES completion:nil]; }]];
+    vc.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Go" style:UIBarButtonItemStyleDone target:nil action:nil];
+    vc.navigationItem.rightBarButtonItem.primaryAction = [UIAction actionWithTitle:@"Go" image:nil identifier:nil handler:^(UIAction *x) {
+        NSDate *day = dp.date;
+        [wvc dismissViewControllerAnimated:YES completion:^{ [w openOnThisDay:day at:ip]; }];
+    }];
+    if ([nav respondsToSelector:@selector(sheetPresentationController)]) {
+        id sheet = [nav valueForKey:@"sheetPresentationController"];
+        Class det = NSClassFromString(@"UISheetPresentationControllerDetent");
+        if (sheet && det) [sheet setValue:@[[det performSelector:@selector(mediumDetent)], [det performSelector:@selector(largeDetent)]] forKey:@"detents"];
+    }
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)keptOnThisDay:(NSDate *)day {
+    NSCalendar *cal = NSCalendar.currentCalendar;
+    NSDateComponents *t = [cal components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:day];
+    NSSet *kept = [NSSet setWithArray:SWStore.shared.kept.array];
+    NSMutableSet *ids = [NSMutableSet set];
+    [SWFetch(NO, nil) enumerateObjectsUsingBlock:^(PHAsset *a, NSUInteger i, BOOL *stop) {
+        if (!a.creationDate || ![kept containsObject:a.localIdentifier]) return;
+        NSDateComponents *dc = [cal components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:a.creationDate];
+        if (dc.month == t.month && dc.day == t.day && dc.year < t.year) [ids addObject:a.localIdentifier];
+    }];
+    SWKeptViewController *k = [SWKeptViewController new];
+    k.onlyIDs = ids;
+    [self.navigationController pushViewController:k animated:YES];
 }
 
 - (void)openCameraRoll {
