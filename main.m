@@ -37,6 +37,7 @@ static NSString *SWAlbumName(NSString *album) { return [album isEqualToString:SW
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *postedTo;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *batches;
 - (void)forgetPosted:(NSString *)ident;
+- (void)resetAll;
 @property (nonatomic) long long freedBytes;
 // Lifetime numbers for the Stats page: counters, postedByAlbum {album: n}, days {yyyy-MM-dd: swipes}.
 @property (nonatomic, strong) NSMutableDictionary *stats;
@@ -123,6 +124,21 @@ static NSString *SWDayKey(NSDate *d) {
     [d setObject:self.batches forKey:@"batches"];
     [d setObject:@(self.freedBytes) forKey:@"freedBytes"];
     [d setObject:self.stats forKey:@"stats"];
+}
+// Back to square one: every decision, queue and number Sweep has kept. The photo library is untouched.
+- (void)resetAll {
+    [self.kept removeAllObjects];
+    [self.trash removeAllObjects];
+    [self.albums removeAllObjects];
+    [self.recentAlbums removeAllObjects];
+    [self.quickAlbums removeAllObjects];
+    [self.lastPhoto removeAllObjects];
+    [self.postedTo removeAllObjects];
+    [self.batches removeAllObjects];
+    self.freedBytes = 0;
+    self.stats = [@{@"since": [NSDate date], @"days": [NSMutableDictionary dictionary],
+                    @"postedByAlbum": [NSMutableDictionary dictionary]} mutableCopy];
+    [self save];
 }
 - (void)forgetPosted:(NSString *)ident {
     NSString *batch = self.postedTo[ident];
@@ -248,7 +264,6 @@ static UIButton *SWMakePill(NSString *symbol, UIColor *color) {
 
 #pragma mark - Album picker (visual)
 
-static void SWRunSelfTest(UIWindow *win) __attribute__((unused));
 static UIBarButtonItem *SWReviewItem(id target, SEL action) {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
@@ -598,100 +613,6 @@ static void SWShowPeople(UIViewController *vc, NSString *album) {
     [vc presentViewController:nav animated:YES completion:nil];
 }
 
-// Writes Documents/sweep-probe.txt: what Sweep can see about each shared album. Field names and
-// counts only, never names or emails, so it's safe to pull off the phone for debugging.
-static void SWProbeIfAsked(void) {
-    NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-    NSMutableString *out = [NSMutableString string];
-    PHFetchResult<PHAssetCollection *> *r = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum
-        subtype:PHAssetCollectionSubtypeAlbumCloudShared options:nil];
-    [out appendFormat:@"auth=%ld albums=%lu\n", (long)[PHPhotoLibrary authorizationStatus], (unsigned long)r.count];
-    NSUInteger i = 0;
-    for (PHAssetCollection *c in r) {
-        NSMutableString *t = [NSMutableString string];
-        NSDictionary *info = SWAlbumPeopleTrace(c.localizedTitle, t);
-        NSArray *people = info[@"people"];
-        NSUInteger withEmail = 0;
-        for (NSDictionary *pp in people) if (pp[@"email"]) withEmail++;
-        [out appendFormat:@"album%lu:%@ people=%@ withEmail=%lu\n", (unsigned long)i++, t, people ? @(people.count) : @"nil", (unsigned long)withEmail];
-    }
-    // Map of the first few albums' records: relationships with counts, and the field names of
-    // whatever they point to. Plus method names that mention members on the album classes.
-    NSUInteger shown = 0;
-    for (PHAssetCollection *c in r) {
-        if (shown++ >= 3) break;
-        @try {
-            id lib = PHPhotoLibrary.sharedPhotoLibrary, pl = nil;
-            for (NSString *k in @[@"photoLibrary", @"photoLibraryForCurrentQueueQoS"]) if ((pl = SWValue(lib, k))) break;
-            NSManagedObjectContext *ctx = SWValue(pl, @"managedObjectContext");
-            NSManagedObjectID *oid = SWValue(c, @"objectID");
-            if (![ctx isKindOfClass:NSManagedObjectContext.class] || ![oid isKindOfClass:NSManagedObjectID.class]) continue;
-            [ctx performBlockAndWait:^{
-                @try {
-                    NSManagedObject *mo = [ctx existingObjectWithID:oid error:nil];
-                    [out appendFormat:@"\nmap%lu entity=%@ class=%s\n", (unsigned long)shown, mo.entity.name, object_getClassName(mo)];
-                    NSMutableArray *attrs = [NSMutableArray array];
-                    for (NSString *k in mo.entity.attributesByName) if ([mo valueForKey:k]) [attrs addObject:k];
-                    [out appendFormat:@" attrs: %@\n", [attrs componentsJoinedByString:@","]];
-                    [mo.entity.relationshipsByName enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSRelationshipDescription *rd, BOOL *stop) {
-                        id v = [mo valueForKey:k];
-                        NSUInteger n = rd.isToMany ? [v count] : (v ? 1 : 0);
-                        [out appendFormat:@" rel %@ -> %@ n=%lu", k, rd.destinationEntity.name, (unsigned long)n];
-                        id first = rd.isToMany ? ([v respondsToSelector:@selector(firstObject)] ? [v firstObject] : [v anyObject]) : v;
-                        if (n && [first isKindOfClass:NSManagedObject.class] && n < 5000) {
-                            NSMutableArray *f = [NSMutableArray array];
-                            for (NSString *a in ((NSManagedObject *)first).entity.attributesByName) if ([first valueForKey:a]) [f addObject:a];
-                            [out appendFormat:@" fields=%@", [f componentsJoinedByString:@","]];
-                        }
-                        [out appendString:@"\n"];
-                    }];
-                } @catch (id e) { [out appendFormat:@" map exc=%@\n", e]; }
-            }];
-        } @catch (id e) { [out appendFormat:@" map exc=%@\n", e]; }
-    }
-    @try {
-        id lib = PHPhotoLibrary.sharedPhotoLibrary, pl = nil;
-        for (NSString *k in @[@"photoLibrary", @"photoLibraryForCurrentQueueQoS"]) if ((pl = SWValue(lib, k))) break;
-        NSManagedObjectContext *ctx = SWValue(pl, @"managedObjectContext");
-        if ([ctx isKindOfClass:NSManagedObjectContext.class]) [ctx performBlockAndWait:^{
-            @try {
-                NSManagedObjectModel *model = ctx.persistentStoreCoordinator.managedObjectModel;
-                for (NSEntityDescription *e in model.entities) {
-                    NSString *ln = e.name.lowercaseString;
-                    if (!([ln containsString:@"cloud"] || [ln containsString:@"comment"] || [ln containsString:@"invit"] || [ln containsString:@"person"] || [ln containsString:@"share"] || [ln containsString:@"particip"])) continue;
-                    NSFetchRequest *fr = [NSFetchRequest fetchRequestWithEntityName:e.name];
-                    NSUInteger n = [ctx countForFetchRequest:fr error:nil];
-                    [out appendFormat:@"\nentity %@ n=%lu attrs=%@", e.name, (unsigned long)n, [e.attributesByName.allKeys componentsJoinedByString:@","]];
-                }
-                // Relationships of one asset in a shared album
-                PHAssetCollection *c0 = r.firstObject;
-                PHAsset *a0 = c0 ? [PHAsset fetchAssetsInAssetCollection:c0 options:nil].firstObject : nil;
-                NSManagedObjectID *aid = SWValue(a0, @"objectID");
-                NSManagedObject *am = [aid isKindOfClass:NSManagedObjectID.class] ? [ctx existingObjectWithID:aid error:nil] : nil;
-                [am.entity.relationshipsByName enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSRelationshipDescription *rd, BOOL *stop) {
-                    id v = [am valueForKey:k];
-                    NSUInteger n = rd.isToMany ? [v count] : (v ? 1 : 0);
-                    if (n) [out appendFormat:@"\nassetrel %@ -> %@ n=%lu", k, rd.destinationEntity.name, (unsigned long)n];
-                }];
-            } @catch (id e) { [out appendFormat:@"\nentity exc=%@", e]; }
-        }];
-    } @catch (id e) {}
-    for (id obj in @[r.firstObject ?: NSNull.null]) {
-        for (Class k = [obj class]; k && k != NSObject.class; k = class_getSuperclass(k)) {
-            unsigned n = 0;
-            Method *ms = class_copyMethodList(k, &n);
-            NSMutableArray *hits = [NSMutableArray array];
-            for (unsigned i = 0; i < n; i++) {
-                NSString *m = NSStringFromSelector(method_getName(ms[i])), *lm = m.lowercaseString;
-                if ([lm containsString:@"subscri"] || [lm containsString:@"invit"] || [lm containsString:@"particip"] || [lm containsString:@"member"] || [lm containsString:@"owner"])
-                    [hits addObject:m];
-            }
-            free(ms);
-            if (hits.count) [out appendFormat:@"\nmethods %s: %@\n", class_getName(k), [hits componentsJoinedByString:@" "]];
-        }
-    }
-    [out writeToFile:[docs stringByAppendingPathComponent:@"sweep-probe.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-}
 
 static NSString *SWMonthYear(NSDate *d) {
     static NSDateFormatter *f;
@@ -1723,25 +1644,6 @@ typedef NSDictionary *_Nonnull (^SWBuilder)(NSSet *kept, NSSet *trash, void (^pr
 @implementation SWCategory
 @end
 
-#pragma mark - Media type labels
-
-// What kind of item this is, as an SF Symbol and a short name.
-static void SWTypeInfo(PHAsset *a, NSString **symbol, NSString **name) {
-    PHAssetMediaSubtype st = a.mediaSubtypes;
-    if (a.mediaType == PHAssetMediaTypeVideo) {
-        if (st & PHAssetMediaSubtypeVideoHighFrameRate) { *symbol = @"slowmo"; *name = @"Slo-mo"; }
-        else if (st & PHAssetMediaSubtypeVideoTimelapse) { *symbol = @"timelapse"; *name = @"Time-lapse"; }
-        else { *symbol = @"video.fill"; *name = @"Video"; }
-        *name = [NSString stringWithFormat:@"%@ · %@", *name, SWDuration(a.duration)];
-        return;
-    }
-    if (a.playbackStyle == PHAssetPlaybackStyleImageAnimated) { *symbol = @"photo.on.rectangle"; *name = @"GIF"; }
-    else if (st & PHAssetMediaSubtypePhotoLive) { *symbol = @"livephoto"; *name = @"Live"; }
-    else if (st & PHAssetMediaSubtypePhotoScreenshot) { *symbol = @"camera.viewfinder"; *name = @"Screenshot"; }
-    else if (st & PHAssetMediaSubtypePhotoDepthEffect) { *symbol = @"cube"; *name = @"Portrait"; }
-    else if (st & PHAssetMediaSubtypePhotoPanorama) { *symbol = @"pano"; *name = @"Panorama"; }
-    else { *symbol = @"photo"; *name = @"Photo"; }
-}
 
 static NSAttributedString *SWSymbolText(NSString *symbol, NSString *text, UIFont *font, UIColor *color) {
     NSMutableAttributedString *out = [NSMutableAttributedString new];
@@ -1818,6 +1720,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 @property (nonatomic, copy) void (^zoomBegan)(void);
 @property (nonatomic, copy) void (^zoomEnded)(void);
 @property (nonatomic, copy) void (^zoomSettled)(void);
+@property (nonatomic, strong) UIView *scrim;
 - (void)resetZoom:(BOOL)animated;
 - (void)showAsset:(nullable PHAsset *)asset caption:(nullable NSString *)caption;
 - (void)setDrag:(CGPoint)d;
@@ -1849,8 +1752,11 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     l.font = [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
     l.textColor = UIColor.whiteColor;
     l.textAlignment = NSTextAlignmentCenter;
-    l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-    l.clipsToBounds = YES;
+    l.backgroundColor = UIColor.clearColor;
+    l.layer.shadowColor = UIColor.blackColor.CGColor;
+    l.layer.shadowOpacity = 0.55;
+    l.layer.shadowRadius = 4;
+    l.layer.shadowOffset = CGSizeMake(0, 1);
     [self addSubview:l];
     return l;
 }
@@ -1902,10 +1808,19 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
         [_sendButton setImage:[UIImage systemImageNamed:@"square.and.arrow.up" withConfiguration:
             [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
         _sendButton.tintColor = UIColor.whiteColor;
-        _sendButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-        _sendButton.layer.cornerRadius = 18;
+        _sendButton.layer.shadowColor = UIColor.blackColor.CGColor;
+        _sendButton.layer.shadowOpacity = 0.55;
+        _sendButton.layer.shadowRadius = 4;
+        _sendButton.layer.shadowOffset = CGSizeMake(0, 1);
         _sendButton.accessibilityLabel = @"Share";
         [self addSubview:_sendButton];
+        _scrim = [UIView new];
+        _scrim.userInteractionEnabled = NO;
+        _scrim.clipsToBounds = YES;
+        CAGradientLayer *gl = [CAGradientLayer layer];
+        gl.colors = @[(id)[UIColor colorWithWhite:0 alpha:0].CGColor, (id)[UIColor colorWithWhite:0 alpha:0.38].CGColor];
+        [_scrim.layer addSublayer:gl];
+        [self insertSubview:_scrim belowSubview:_infoLabel];
 
         _muteIcon = [UIImageView new];
         _muteIcon.contentMode = UIViewContentModeCenter;
@@ -1970,17 +1885,22 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     CGFloat L = CGRectGetMinX(R), T = CGRectGetMinY(R), RW = R.size.width, Bot = CGRectGetMaxY(R);
 
     self.infoLabel.numberOfLines = 2;
-    CGSize s = [self.infoLabel sizeThatFits:CGSizeMake(RW - 44, 80)];
-    CGFloat w = MIN(s.width + 28, RW - 24), h = s.height + 12;
-    self.infoLabel.frame = CGRectMake(L + (RW - w) / 2, Bot - h - 12, w, h);
-    self.infoLabel.layer.cornerRadius = MIN(h / 2, 16);
+    self.infoLabel.textAlignment = NSTextAlignmentLeft;
+    CGFloat h = [self.infoLabel sizeThatFits:CGSizeMake(RW - 32, 80)].height;
+    self.infoLabel.frame = CGRectMake(L + 16, Bot - h - 14, RW - 32, h);
+    BOOL edge = Bot >= B.height - 1;
+    self.scrim.frame = CGRectMake(L, Bot - MIN(110, R.size.height / 3), RW, MIN(110, R.size.height / 3));
+    self.scrim.layer.cornerRadius = edge ? 22 : 0;
+    self.scrim.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.scrim.layer.sublayers.firstObject.frame = self.scrim.bounds;
+    [CATransaction commit];
 
-    CGSize ts = [self.typeLabel sizeThatFits:CGSizeMake(RW - 80, 30)];
-    CGFloat th = ts.height + 10;
-    self.typeLabel.frame = CGRectMake(L + 12, T + 12, ts.width + 20, th);
-    self.sendButton.frame = CGRectMake(L + RW - 12 - 36, T + 10, 36, 36);
+    CGSize ts = [self.typeLabel sizeThatFits:CGSizeMake(60, 30)];
+    self.typeLabel.frame = CGRectMake(L + 14, T + 14, ts.width, ts.height);
+    self.sendButton.frame = CGRectMake(L + RW - 8 - 40, T + 6, 40, 40);
     [self bringSubviewToFront:self.sendButton];
-    self.typeLabel.layer.cornerRadius = th / 2;
 
     CGFloat seekY = Bot - h - 12 - 10 - 34;
     self.muteIcon.frame = CGRectMake(L + RW - 34 - 12, seekY, 34, 34);
@@ -2010,7 +1930,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)sv { return self.imageView; }
 
-- (NSArray<UIView *> *)zoomChrome { return @[self.infoLabel, self.typeLabel, self.muteIcon, self.seekBar, self.sendButton, self.mediaClip]; }
+- (NSArray<UIView *> *)zoomChrome { return @[self.infoLabel, self.typeLabel, self.muteIcon, self.seekBar, self.sendButton, self.mediaClip, self.scrim]; }
 
 - (void)scrollViewWillBeginZooming:(UIScrollView *)sv withView:(UIView *)v {
     if (self.zoomed) return;
@@ -2035,7 +1955,6 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
         self.zoomScroll.clipsToBounds = YES;
         self.imageView.layer.cornerRadius = 22;
         self.imageView.backgroundColor = UIColor.blackColor;
-        [self setNeedsLayout];
     };
     // Where the zoomed photo sits on screen right now, in the card's coordinates.
     CGRect now = [self.zoomScroll convertRect:self.imageView.frame toView:self];
@@ -2209,9 +2128,14 @@ static NSString *SWClock(double t) {
         });
     }
 
-    NSString *symbol = nil, *name = nil;
-    SWTypeInfo(asset, &symbol, &name);
-    self.typeLabel.attributedText = SWSymbolText(symbol, name, [UIFont systemFontOfSize:13 weight:UIFontWeightBold], UIColor.whiteColor);
+    BOOL live = (asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive) != 0 && asset.mediaType == PHAssetMediaTypeImage;
+    if (live) {
+        NSTextAttachment *ta = [NSTextAttachment new];
+        ta.image = [[UIImage systemImageNamed:@"livephoto" withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]] imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+        self.typeLabel.attributedText = [NSAttributedString attributedStringWithAttachment:ta];
+    } else self.typeLabel.attributedText = nil;
+    self.typeLabel.hidden = !live;
     [self setNeedsLayout];
 
     CGFloat scale = UIScreen.mainScreen.scale;
@@ -3682,7 +3606,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *statusItems;
 @property (nonatomic, copy) NSString *pendingPulse;
 @property (nonatomic, strong) UIView *zoomDim;
-@property (nonatomic) NSUInteger zoomIndex;
+@property (nonatomic, strong) NSMapTable<UIView *, NSNumber *> *zoomFaded;
 @property (nonatomic, strong) UIScrollView *trayScroll;
 @property (nonatomic) BOOL picking;
 @property (nonatomic, strong) UILabel *hoverDate;
@@ -3907,29 +3831,31 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             wz.dragging = NO;
             wz.pastLine = NO;
             [wc setDrag:CGPointZero];
-            wz.zoomIndex = [wz.view.subviews indexOfObject:wc];
-            [wz.view bringSubviewToFront:wc];
             wz.zoomDim.frame = wz.view.bounds;
-            wz.backCard.hidden = YES; // nothing behind the zoomed photo
+            [wz.view insertSubview:wz.zoomDim belowSubview:wc];
+            wz.zoomFaded = [NSMapTable strongToStrongObjectsMapTable];
+            for (UIView *v in wz.view.subviews)
+                if (v != wc && v != wz.zoomDim && v.alpha > 0) [wz.zoomFaded setObject:@(v.alpha) forKey:v];
             [UIView animateWithDuration:0.2 animations:^{
-                wz.glow.alpha = 0;
+                for (UIView *v in wz.zoomFaded) v.alpha = 0; // nothing but the photo while zooming
                 wc.layer.shadowOpacity = 0;
                 [wz placeCard:wc back:NO];
-                wz.backCard.transform = CGAffineTransformMakeScale(0.94, 0.94);
                 wz.zoomDim.alpha = 1;
-                wz.navigationController.navigationBar.alpha = 0; // nothing but the photo while zooming
+                wz.navigationController.navigationBar.alpha = 0;
             }];
-            [wz.view insertSubview:wz.zoomDim belowSubview:wc];
         };
         c.zoomEnded = ^{
-            [UIView animateWithDuration:0.42 animations:^{ wz.zoomDim.alpha = 0; wc.layer.shadowOpacity = 0.22; wz.navigationController.navigationBar.alpha = 1; }];
+            [UIView animateWithDuration:0.42 animations:^{ wz.zoomDim.alpha = 0; }];
         };
         c.zoomSettled = ^{
-            // Put the card back in its place in the stack, so the top bar and counts sit above it again.
-            NSUInteger i = wz.zoomIndex;
-            if (i != NSNotFound && i < wz.view.subviews.count) [wz.view insertSubview:wc atIndex:(NSInteger)i];
-            wz.zoomIndex = NSNotFound;
-            wz.backCard.hidden = wz.backCard.asset == nil;
+            // The photo is home: bring everything else back, right where it was.
+            NSMapTable *faded = wz.zoomFaded;
+            wz.zoomFaded = nil;
+            [UIView animateWithDuration:0.2 animations:^{
+                for (UIView *v in faded) v.alpha = [[faded objectForKey:v] doubleValue];
+                wc.layer.shadowOpacity = 0.22;
+                wz.navigationController.navigationBar.alpha = 1;
+            }];
         };
     }
     self.zoomDim = [[UIView alloc] initWithFrame:self.view.bounds];
@@ -3938,7 +3864,6 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.zoomDim.userInteractionEnabled = NO;
     self.zoomDim.alpha = 0;
     [self.view addSubview:self.zoomDim];
-    self.zoomIndex = NSNotFound;
 
     [self refreshUI];
     [self reload];
@@ -4055,6 +3980,9 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.topCard.active = NO;
     self.backCard.active = NO;
     [self.topCard resetZoom:NO];
+    for (UIView *v in self.zoomFaded) v.alpha = [[self.zoomFaded objectForKey:v] doubleValue];
+    self.zoomFaded = nil;
+    self.zoomDim.alpha = 0;
     self.navigationController.navigationBar.alpha = 1;
 }
 
@@ -6005,16 +5933,15 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     __weak typeof(self) w = self;
     UIAction *reset = [UIAction actionWithTitle:@"Reset" image:[UIImage systemImageNamed:@"arrow.counterclockwise"] identifier:nil handler:^(UIAction *x) {
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Are you sure?"
-            message:[NSString stringWithFormat:@"%@ go back in the pile to sort again.", SWPlural(s.kept.count, @"kept photo")]
+            message:@"Sweep starts over from scratch: everything you kept, marked to delete or lined up for shared albums is cleared, along with your stats. Your photos aren't touched."
             preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
         [ac addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *y) {
-            [s.kept removeAllObjects]; [s save]; [w refreshCounts]; [w updateChrome];
+            [s resetAll]; [w refreshCounts]; [w updateChrome];
         }]];
         [w presentViewController:ac animated:YES completion:nil];
     }];
     reset.attributes = UIMenuElementAttributesDestructive;
-    if (s.kept.count == 0) reset.attributes = UIMenuElementAttributesDisabled;
     NSMutableArray<UIMenuElement *> *clearItems = [NSMutableArray array];
     for (NSString *name in albums) {
         UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:@"%@  ·  %@", SWAlbumName(name), SWFormatCount(s.albums[name].count)]
@@ -6489,24 +6416,12 @@ static UIContextualAction *SWTileAction(UITableView *tv, NSString *symbol, NSStr
 @property (nonatomic, strong) UIWindow *window;
 @end
 
-#pragma mark - Self-test (for checking a build without a Mac)
 
-@interface SWSwipeViewController (SelfTest)
-- (void)openTray;
-- (void)cancelPick;
-- (void)skip;
-- (void)undo;
-@end
 
 static NSString *SWDocs(NSString *name) {
     return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:name];
 }
 
-static void SWLogLine(NSString *line) {
-    NSString *path = SWDocs(@"selftest/log.txt");
-    NSString *old = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    [[old stringByAppendingFormat:@"%@ %@\n", [NSDate date], line] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-}
 
 static void SWExceptionHandler(NSException *e) {
     NSString *text = [NSString stringWithFormat:@"%@\n%@: %@\n%@\n", [NSDate date], e.name, e.reason,
@@ -6514,55 +6429,7 @@ static void SWExceptionHandler(NSException *e) {
     [text writeToFile:SWDocs(@"sweep-exception.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
-static void SWShot(UIWindow *win, NSString *name) {
-    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:win.bounds];
-    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [win drawViewHierarchyInRect:win.bounds afterScreenUpdates:YES];
-    }];
-    [UIImageJPEGRepresentation(img, 0.7) writeToFile:SWDocs([NSString stringWithFormat:@"selftest/%@.jpg", name]) atomically:YES];
-    SWLogLine([@"shot " stringByAppendingString:name]);
-}
 
-// Opens each screen in turn and saves a screenshot of it to Documents/selftest (Files app: On My
-// iPhone > Sweep). Decisions made during the run are undone so nothing in the library changes.
-static void SWRunSelfTest(UIWindow *win) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    [fm removeItemAtPath:SWDocs(@"selftest") error:nil];
-    [fm createDirectoryAtPath:SWDocs(@"selftest") withIntermediateDirectories:YES attributes:nil error:nil];
-    UINavigationController *nav = (UINavigationController *)win.rootViewController;
-    SWHomeViewController *home = (SWHomeViewController *)nav.viewControllers.firstObject;
-    NSString *shared = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum
-        subtype:PHAssetCollectionSubtypeAlbumCloudShared options:nil].firstObject.localizedTitle;
-
-    NSArray *steps = @[
-        ^{ [nav popToRootViewControllerAnimated:NO]; },
-        ^{ SWShot(win, @"01-home"); [nav pushViewController:[SWLibraryViewController new] animated:NO]; },
-        ^{ SWShot(win, @"02-library"); [nav popToRootViewControllerAnimated:NO];
-           [home.table setContentOffset:CGPointMake(0, 300) animated:NO]; },
-        ^{ SWShot(win, @"03-home-scrolled"); [home.table setContentOffset:CGPointZero animated:NO];
-           [home tableView:home.table didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]]; },
-        ^{ SWShot(win, @"04-swipe"); },
-        ^{ SWSwipeViewController *sv = (SWSwipeViewController *)nav.topViewController;
-           if ([sv isKindOfClass:SWSwipeViewController.class]) [sv openTray]; },
-        ^{ SWShot(win, @"05-tray"); SWSwipeViewController *sv = (SWSwipeViewController *)nav.topViewController;
-           if ([sv isKindOfClass:SWSwipeViewController.class]) [sv cancelPick]; },
-        ^{ SWSwipeViewController *sv = (SWSwipeViewController *)nav.topViewController;
-           if ([sv isKindOfClass:SWSwipeViewController.class]) [sv skip]; },
-        ^{ SWShot(win, @"06-after-skip"); SWSwipeViewController *sv = (SWSwipeViewController *)nav.topViewController;
-           if ([sv isKindOfClass:SWSwipeViewController.class]) [sv undo]; },
-        ^{ SWShot(win, @"07-after-undo"); if (shared) SWShowPeople(nav.topViewController, shared); },
-        ^{ SWShot(win, @"08-members"); [nav.topViewController dismissViewControllerAnimated:NO completion:nil];
-           [nav popToRootViewControllerAnimated:NO]; },
-        ^{ SWLogLine(@"done"); SWProbeIfAsked(); },
-    ];
-    SWLogLine(@"start");
-    for (NSUInteger i = 0; i < steps.count; i++) {
-        dispatch_block_t step = steps[i];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((1 + i * 2.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            @try { step(); } @catch (NSException *e) { SWLogLine([NSString stringWithFormat:@"step %lu threw %@: %@", (unsigned long)i, e.name, e.reason]); }
-        });
-    }
-}
 
 @implementation SWAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
