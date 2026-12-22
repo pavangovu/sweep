@@ -249,6 +249,38 @@ static UIButton *SWMakePill(NSString *symbol, UIColor *color) {
 #pragma mark - Album picker (visual)
 
 static void SWRunSelfTest(UIWindow *win);
+static UIBarButtonItem *SWReviewItem(id target, SEL action) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+    b.contentEdgeInsets = UIEdgeInsetsMake(7, 13, 7, 15);
+    b.layer.cornerRadius = 17;
+    b.layer.shadowOffset = CGSizeMake(0, 2);
+    b.layer.shadowRadius = 8;
+    b.tag = -1;
+    [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
+    return [[UIBarButtonItem alloc] initWithCustomView:b];
+}
+static void SWSetReviewCount(UIBarButtonItem *it, NSUInteger n) {
+    UIButton *b = (UIButton *)it.customView;
+    if (![b isKindOfClass:UIButton.class]) return;
+    UIColor *ink = n ? UIColor.whiteColor : UIColor.secondaryLabelColor;
+    [b setImage:[[UIImage systemImageNamed:@"trash.fill" withConfiguration:
+        [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightBold]] imageWithTintColor:ink renderingMode:UIImageRenderingModeAlwaysOriginal] forState:UIControlStateNormal];
+    [b setTitle:n ? [NSString stringWithFormat:@"  Review %@", SWFormatCount(n)] : @"  Review" forState:UIControlStateNormal];
+    [b setTitleColor:ink forState:UIControlStateNormal];
+    b.backgroundColor = n ? UIColor.systemRedColor : UIColor.tertiarySystemFillColor;
+    b.layer.shadowColor = UIColor.systemRedColor.CGColor;
+    b.layer.shadowOpacity = n ? 0.55 : 0;
+    [b sizeToFit];
+    NSInteger old = b.tag;
+    b.tag = (NSInteger)n;
+    if (old >= 0 && (NSInteger)n > old) { // a little bounce when something new is marked
+        [UIView animateWithDuration:0.1 animations:^{ b.transform = CGAffineTransformMakeScale(1.12, 1.12); } completion:^(BOOL f) {
+            [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.5 initialSpringVelocity:0 options:0 animations:^{ b.transform = CGAffineTransformIdentity; } completion:nil];
+        }];
+    }
+}
+
 // The navigation item to use: the container's when a screen is shown inside one.
 static UINavigationItem *SWNavItem(UIViewController *vc) {
     UIViewController *p = vc.parentViewController;
@@ -502,7 +534,7 @@ static UIImage *SWInitialsImage(NSString *name, CGFloat side) {
         [sections addObject:@{@"title": [NSString stringWithFormat:@"Participants · %lu", (unsigned long)rows.count], @"rows": rows}];
         if (left.count) [sections addObject:@{@"title": @"Left or declined", @"rows": left}];
         NSMutableArray *notes = [NSMutableArray array];
-        if (!info[@"people"]) [notes addObject:@"iOS didn't share the member list for this album. In Photos, open the album and tap the person icon."];
+        if (![info[@"people"] count]) [notes addObject:@"iOS doesn't let other apps see who else is in a shared album. Photos has the full list: open the album and tap the person icon."];
         if (info[@"open"]) [notes addObject:[info[@"open"] boolValue] ? @"Members can add photos too." : @"Only the owner can add photos."];
         self.footer = [notes componentsJoinedByString:@" "];
     }
@@ -1757,7 +1789,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     }];
 }
 
-@interface SWCardView : UIView
+@interface SWCardView : UIView <UIScrollViewDelegate>
 @property (nonatomic, strong, nullable) PHAsset *asset;
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) UILabel *infoLabel, *typeLabel;
@@ -1776,6 +1808,9 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 @property (nonatomic, strong) UILabel *seekTime;
 @property (nonatomic, strong) id timeObserver;
 @property (nonatomic) CGPoint zoomStart;
+@property (nonatomic, strong) UIScrollView *zoomScroll;
+@property (nonatomic, copy) void (^zoomBegan)(void);
+- (void)resetZoom:(BOOL)animated;
 - (void)showAsset:(nullable PHAsset *)asset caption:(nullable NSString *)caption;
 - (void)setDrag:(CGPoint)d;
 - (BOOL)handleTap; // video: mute/unmute; Live Photo: play it. NO when the tap wasn't used.
@@ -1825,12 +1860,23 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
         _imageView.backgroundColor = UIColor.blackColor;
         _imageView.clipsToBounds = YES;
         _imageView.layer.cornerRadius = 22;
-        [self addSubview:_imageView];
+        _zoomScroll = [UIScrollView new];
+        _zoomScroll.delegate = self;
+        _zoomScroll.minimumZoomScale = 1;
+        _zoomScroll.maximumZoomScale = 6;
+        _zoomScroll.bouncesZoom = YES;
+        _zoomScroll.clipsToBounds = YES;
+        _zoomScroll.layer.cornerRadius = 22;
+        _zoomScroll.showsHorizontalScrollIndicator = _zoomScroll.showsVerticalScrollIndicator = NO;
+        _zoomScroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+        _zoomScroll.panGestureRecognizer.enabled = NO; // one finger swipes the card until you zoom in
+        [_zoomScroll addSubview:_imageView];
+        [self addSubview:_zoomScroll];
 
         _mediaClip = [UIView new];
         _mediaClip.clipsToBounds = YES;
         _mediaClip.layer.cornerRadius = 22;
-        _mediaClip.userInteractionEnabled = YES;
+        _mediaClip.userInteractionEnabled = NO; // touches go through to the zooming photo underneath
         [self addSubview:_mediaClip];
 
         _playerLayer = [AVPlayerLayer new];
@@ -1894,7 +1940,11 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGSize B = self.bounds.size;
-    self.imageView.frame = self.bounds;
+    if (self.zoomScroll.zoomScale <= 1.001) {
+        self.zoomScroll.frame = self.bounds;
+        self.imageView.frame = self.zoomScroll.bounds;
+        self.zoomScroll.contentSize = self.bounds.size;
+    }
     self.mediaClip.frame = self.bounds;
     self.liveView.frame = self.mediaClip.bounds;
     [CATransaction begin];
@@ -1940,6 +1990,30 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     self.shareStamp.alpha = down ? MAX(0, MIN(1, d.y / 90.0)) : 0;
     self.keepStamp.alpha = up || down ? 0 : MAX(0, MIN(1, d.x / 90.0));
     self.deleteStamp.alpha = up || down ? 0 : MAX(0, MIN(1, -d.x / 90.0));
+}
+
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)sv { return self.imageView; }
+
+- (NSArray<UIView *> *)zoomChrome { return @[self.infoLabel, self.typeLabel, self.muteIcon, self.seekBar, self.sendButton, self.mediaClip]; }
+
+- (void)scrollViewWillBeginZooming:(UIScrollView *)sv withView:(UIView *)v {
+    if (self.zoomed) return;
+    self.zoomed = YES;
+    if (self.zoomBegan) self.zoomBegan();
+    [UIView animateWithDuration:0.15 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 0; }];
+}
+
+- (void)scrollViewDidEndZooming:(UIScrollView *)sv withView:(UIView *)v atScale:(CGFloat)scale {
+    if (scale <= 1.02) [self resetZoom:YES];
+    else sv.panGestureRecognizer.enabled = YES; // now one finger moves around the zoomed photo
+}
+
+- (void)resetZoom:(BOOL)animated {
+    self.zoomScroll.panGestureRecognizer.enabled = NO;
+    if (self.zoomScroll.zoomScale > 1.001) [self.zoomScroll setZoomScale:1 animated:animated];
+    self.zoomed = NO;
+    [UIView animateWithDuration:animated ? 0.2 : 0 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 1; }];
+    [self setNeedsLayout];
 }
 
 - (void)updateMuteIcon {
@@ -2064,6 +2138,7 @@ static NSString *SWClock(double t) {
     self.asset = asset;
     self.imageView.image = nil;
     [self setDrag:CGPointZero];
+    if (self.zoomed || self.zoomScroll.zoomScale > 1.001) [self resetZoom:NO];
     self.hidden = (asset == nil);
     if (!asset) return;
 
@@ -2226,12 +2301,18 @@ static NSString *SWClock(double t) {
 }
 @end
 
+@interface SWPhotoViewer : UIViewController
+@property (nonatomic, strong) PHAsset *asset;
+@end
+
 @interface SWReviewViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate>
 @property (nonatomic, strong) NSMutableArray<PHAsset *> *assets;
 @property (nonatomic, strong) UICollectionView *collectionView;
 @property (nonatomic, strong) UICollectionViewFlowLayout *layout;
 @property (nonatomic, strong) UIButton *deleteButton;
 @property (nonatomic, strong) UILabel *hintLabel;
+@property (nonatomic) BOOL selecting;
+@property (nonatomic, strong) UIBarButtonItem *keepItem;
 @end
 
 @implementation SWReviewViewController
@@ -2252,7 +2333,7 @@ static NSString *SWClock(double t) {
     [s save];
 
     self.hintLabel = [UILabel new];
-    self.hintLabel.text = @"Tap a photo to keep it instead. Ones marked → were posted to a shared album and are only deleted once Sweep finds them there.";
+    self.hintLabel.text = @"Changed your mind? Tap Select to keep some. Ones marked → were posted to a shared album and are only deleted once Sweep finds them there.";
     self.hintLabel.numberOfLines = 0;
     self.hintLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     self.hintLabel.textColor = UIColor.secondaryLabelColor;
@@ -2312,6 +2393,60 @@ static NSString *SWClock(double t) {
     [self.deleteButton setTitle:t forState:UIControlStateNormal];
     self.deleteButton.enabled = n > 0;
     self.deleteButton.alpha = n > 0 ? 1 : 0.4;
+    [self updateSelectUI];
+}
+
+- (void)updateSelectUI {
+    SWNavItem(self).rightBarButtonItem = self.assets.count == 0 ? nil
+        : [[UIBarButtonItem alloc] initWithTitle:self.selecting ? @"Done" : @"Select"
+                                           style:self.selecting ? UIBarButtonItemStyleDone : UIBarButtonItemStylePlain
+                                          target:self action:@selector(toggleSelect)];
+    NSUInteger n = self.collectionView.indexPathsForSelectedItems.count;
+    if (!self.keepItem) self.keepItem = [[UIBarButtonItem alloc] initWithTitle:@"Keep" style:UIBarButtonItemStyleDone target:self action:@selector(keepSelected)];
+    self.keepItem.title = n ? [NSString stringWithFormat:@"Keep %@", SWFormatCount(n)] : @"Keep";
+    self.keepItem.enabled = n > 0;
+    UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+    self.toolbarItems = @[flex, self.keepItem, flex];
+    if (self.parentViewController && self.parentViewController != self.navigationController)
+        self.parentViewController.toolbarItems = self.toolbarItems;
+    [self.navigationController setToolbarHidden:!self.selecting animated:YES];
+    self.deleteButton.hidden = self.selecting;
+}
+
+- (void)toggleSelect {
+    self.selecting = !self.selecting;
+    self.collectionView.allowsMultipleSelection = self.selecting;
+    if (!self.selecting) for (NSIndexPath *ip in self.collectionView.indexPathsForSelectedItems) [self.collectionView deselectItemAtIndexPath:ip animated:NO];
+    [self updateSelectUI];
+}
+
+- (void)keepSelected {
+    NSArray<NSIndexPath *> *ips = [self.collectionView.indexPathsForSelectedItems sortedArrayUsingSelector:@selector(compare:)];
+    if (!ips.count) return;
+    SWStore *s = SWStore.shared;
+    NSMutableIndexSet *gone = [NSMutableIndexSet indexSet];
+    for (NSIndexPath *ip in ips) {
+        NSString *ident = self.assets[ip.item].localIdentifier;
+        [s.trash removeObject:ident];
+        [s.kept addObject:ident];
+        [s forgetPosted:ident];
+        [gone addIndex:ip.item];
+    }
+    [s save];
+    [self.assets removeObjectsAtIndexes:gone];
+    [self.collectionView deleteItemsAtIndexPaths:ips];
+    self.selecting = NO;
+    self.collectionView.allowsMultipleSelection = NO;
+    [self refresh];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.navigationController setToolbarHidden:YES animated:animated];
+}
+
+- (void)collectionView:(UICollectionView *)cv didDeselectItemAtIndexPath:(NSIndexPath *)ip {
+    if (self.selecting) [self updateSelectUI];
 }
 
 - (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section { return (NSInteger)[self.assets count]; }
@@ -2340,15 +2475,13 @@ static NSString *SWClock(double t) {
 }
 
 - (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)ip {
-    PHAsset *a = self.assets[ip.item];
-    SWStore *s = SWStore.shared;
-    [s.trash removeObject:a.localIdentifier];
-    [s.kept addObject:a.localIdentifier];
-    [s forgetPosted:a.localIdentifier];
-    [s save];
-    [self.assets removeObjectAtIndex:ip.item];
-    [cv deleteItemsAtIndexPaths:@[ip]];
-    [self refresh];
+    if (self.selecting) { [self updateSelectUI]; return; }
+    [cv deselectItemAtIndexPath:ip animated:NO];
+    SWPhotoViewer *v = [SWPhotoViewer new];
+    v.asset = self.assets[ip.item];
+    v.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    v.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    [self presentViewController:v animated:YES completion:nil];
 }
 
 - (void)deleteTapped {
@@ -2456,14 +2589,11 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
 
 #pragma mark - Album browser
 
-@interface SWPhotoViewer : UIViewController
-@property (nonatomic, strong) PHAsset *asset;
-@end
-
 @interface SWPhotoViewer () <UIScrollViewDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIScrollView *scroll;
 @property (nonatomic, strong) UIImageView *iv;
 @property (nonatomic, strong) UIButton *shareBtn;
+@property (nonatomic, strong) NSArray<UIView *> *chrome;
 @end
 
 @implementation SWPhotoViewer
@@ -2509,6 +2639,7 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
     [self.view addSubview:date];
     UILabel *hint = [UILabel new];
     hint.text = @"Pinch or double-tap to zoom · swipe down to close";
+    hint.alpha = 0;
     hint.textColor = [UIColor colorWithWhite:1 alpha:0.6];
     hint.font = [UIFont systemFontOfSize:12];
     hint.textAlignment = NSTextAlignmentCenter;
@@ -2530,7 +2661,10 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
     UITapGestureRecognizer *dbl = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(doubleTap:)];
     dbl.numberOfTapsRequired = 2;
     [self.scroll addGestureRecognizer:dbl];
-    UITapGestureRecognizer *one = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(close)];
+    // Just the photo at first; a tap brings up the date and buttons, another hides them.
+    self.chrome = @[date, hint, closeBtn, self.shareBtn];
+    for (UIView *v in self.chrome) v.alpha = 0;
+    UITapGestureRecognizer *one = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleChrome)];
     [one requireGestureRecognizerToFail:dbl];
     [self.scroll addGestureRecognizer:one];
     UIPanGestureRecognizer *down = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragDown:)];
@@ -2590,6 +2724,11 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
 }
 - (void)share { SWShareAssets(@[self.asset], self, self.shareBtn); }
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)toggleChrome {
+    CGFloat to = self.chrome.firstObject.alpha > 0.5 ? 0 : 1;
+    [UIView animateWithDuration:0.2 animations:^{ for (UIView *v in self.chrome) v.alpha = to; }];
+}
+- (BOOL)prefersStatusBarHidden { return YES; }
 @end
 
 @interface SWAlbumBrowserViewController ()
@@ -2667,11 +2806,16 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
             for (NSString *ident in waitingIDs) if (byID[ident]) [list addObject:byID[ident]];
         }
         NSUInteger inAlbum = 0;
+        NSMutableArray<PHAsset *> *posted = [NSMutableArray array];
+        PHFetchOptions *newest = [PHFetchOptions new];
+        newest.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO]];
         for (PHAssetCollection *c in SWCollectionsNamed(album)) {
-            PHFetchResult<PHAsset *> *r = [PHAsset fetchAssetsInAssetCollection:c options:nil];
+            PHFetchResult<PHAsset *> *r = [PHAsset fetchAssetsInAssetCollection:c options:newest];
             inAlbum += r.count;
-            for (NSInteger i = (NSInteger)r.count - 1; i >= 0; i--) [list addObject:r[i]]; // most recently added first
+            [r enumerateObjectsUsingBlock:^(PHAsset *a, NSUInteger i, BOOL *stop) { [posted addObject:a]; }];
         }
+        [posted sortUsingDescriptors:newest.sortDescriptors]; // newest at the top, across copies of the album
+        [list addObjectsFromArray:posted];
         NSDictionary *dates = SWAlbumDates(album);
         NSString *range = SWDateRange(dates[@"first"], dates[@"last"]);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -3244,6 +3388,10 @@ typedef NS_ENUM(NSInteger, SWBucketKind) { SWBucketAlbum, SWBucketNew, SWBucketM
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.seg = [[UISegmentedControl alloc] initWithItems:@[@"To Delete", @"Shared Albums"]];
     self.seg.selectedSegmentIndex = self.tab;
+    UIFont *f = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [self.seg setTitleTextAttributes:@{NSFontAttributeName: f, NSForegroundColorAttributeName: UIColor.secondaryLabelColor} forState:UIControlStateNormal];
+    [self.seg setTitleTextAttributes:@{NSFontAttributeName: f, NSForegroundColorAttributeName: UIColor.whiteColor} forState:UIControlStateSelected];
+    self.seg.frame = CGRectMake(0, 0, 270, 34);
     [self.seg addTarget:self action:@selector(switched) forControlEvents:UIControlEventValueChanged];
     self.navigationItem.titleView = self.seg;
     [self show:self.tab];
@@ -3255,10 +3403,8 @@ typedef NS_ENUM(NSInteger, SWBucketKind) { SWBucketAlbum, SWBucketNew, SWBucketM
 }
 
 - (void)updateCounts {
-    SWStore *s = SWStore.shared;
-    [self.seg setTitle:s.trash.count ? [NSString stringWithFormat:@"To Delete · %@", SWFormatCount(s.trash.count)] : @"To Delete" forSegmentAtIndex:0];
-    [self.seg setTitle:s.queuedCount ? [NSString stringWithFormat:@"Shared · %@", SWFormatCount(s.queuedCount)] : @"Shared Albums" forSegmentAtIndex:1];
-    [self.seg sizeToFit];
+    // Red when you're on To Delete, blue on Shared Albums.
+    self.seg.selectedSegmentTintColor = self.tab == 0 ? UIColor.systemRedColor : UIColor.systemBlueColor;
 }
 
 - (void)switched { [self show:self.seg.selectedSegmentIndex]; }
@@ -3280,7 +3426,7 @@ typedef NS_ENUM(NSInteger, SWBucketKind) { SWBucketAlbum, SWBucketNew, SWBucketM
     [self.view addSubview:c.view];
     [c didMoveToParentViewController:self];
     self.child = c;
-    [self updateCounts];
+    [UIView animateWithDuration:0.2 animations:^{ [self updateCounts]; }];
 }
 @end
 
@@ -3379,6 +3525,9 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 @property (nonatomic, strong) CAGradientLayer *glowLayer;
 @property (nonatomic) BOOL pastLine;
 @property (nonatomic, strong) UIButton *toast;
+@property (nonatomic, strong) UIStackView *statusStack;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *statusItems;
+@property (nonatomic, copy) NSString *pendingPulse;
 @property (nonatomic, strong) UIScrollView *trayScroll;
 @property (nonatomic) BOOL picking;
 @property (nonatomic, strong) UILabel *hoverDate;
@@ -3409,7 +3558,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     self.history = [NSMutableArray array];
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Review" style:UIBarButtonItemStyleDone target:self action:@selector(openReview)];
+    self.navigationItem.rightBarButtonItem = SWReviewItem(self, @selector(openReview));
 
     self.statusLabel = [UILabel new];
     self.statusLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
@@ -3419,6 +3568,40 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.statusLabel.userInteractionEnabled = YES;
     [self.statusLabel addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(statusTapped)]];
     [self.view addSubview:self.statusLabel];
+
+    // Counts as icons: photos to go, kept and later (this session), to delete, waiting for albums.
+    self.statusItems = [NSMutableDictionary dictionary];
+    self.statusStack = [UIStackView new];
+    self.statusStack.axis = UILayoutConstraintAxisHorizontal;
+    self.statusStack.spacing = 22;
+    self.statusStack.alignment = UIStackViewAlignmentCenter;
+    self.statusStack.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusStack.hidden = YES;
+    NSArray *defs = @[@[@"left", @"photo.on.rectangle.angled", UIColor.secondaryLabelColor],
+                      @[@"kept", @"checkmark.circle.fill", UIColor.systemGreenColor],
+                      @[@"later", @"clock.fill", SWHex(0xFFB340)],
+                      @[@"trash", @"trash.fill", UIColor.systemRedColor],
+                      @[@"plane", @"paperplane.fill", UIColor.systemBlueColor]];
+    for (NSArray *d in defs) {
+        UIImageView *iv = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:d[1] withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]]];
+        iv.tintColor = d[2];
+        iv.contentMode = UIViewContentModeCenter;
+        UILabel *l = [UILabel new];
+        l.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightSemibold];
+        l.textColor = d[2];
+        UIStackView *item = [[UIStackView alloc] initWithArrangedSubviews:@[iv, l]];
+        item.spacing = 6;
+        item.alignment = UIStackViewAlignmentCenter;
+        [self.statusStack addArrangedSubview:item];
+        self.statusItems[d[0]] = @{@"v": item, @"i": iv, @"l": l, @"c": d[2]};
+    }
+    [self.statusStack addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(statusTapped)]];
+    [self.view addSubview:self.statusStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.statusStack.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.statusStack.centerYAnchor constraintEqualToAnchor:self.statusLabel.centerYAnchor],
+    ]];
 
     self.emptyLabel = [UILabel new];
     self.emptyLabel.numberOfLines = 0;
@@ -3558,9 +3741,23 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
         tap.delegate = self;
         [c addGestureRecognizer:tap];
     }
-    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(cardPinched:)];
-    pinch.delegate = self;
-    [self.view addGestureRecognizer:pinch];
+    __weak typeof(self) wz = self;
+    for (SWCardView *c in @[self.topCard, self.backCard]) {
+        __weak SWCardView *wc = c;
+        c.zoomBegan = ^{
+            if (wc != wz.topCard || wz.picking || wz.animating) { [wc resetZoom:NO]; return; }
+            // A second finger turns a drag into a zoom: put the card back first.
+            wz.panGR.enabled = NO; wz.panGR.enabled = YES;
+            wz.dragging = NO;
+            wz.pastLine = NO;
+            [wc setDrag:CGPointZero];
+            [UIView animateWithDuration:0.2 animations:^{
+                wz.glow.alpha = 0;
+                [wz placeCard:wc back:NO];
+                wz.backCard.transform = CGAffineTransformMakeScale(0.94, 0.94);
+            }];
+        };
+    }
 
     [self refreshUI];
     [self reload];
@@ -3761,26 +3958,33 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     NSUInteger left = self.queue.count > (NSUInteger)self.index ? self.queue.count - self.index : 0;
     NSUInteger marked = s.trash.count;
     if (!self.loading) {
-        // Icons with counts: photos to go, red trash to delete, blue paper plane waiting for albums.
-        UIFont *sf = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-        NSMutableAttributedString *st = [NSMutableAttributedString new];
-        NSAttributedString *gap = [[NSAttributedString alloc] initWithString:@"      " attributes:@{NSFontAttributeName: sf}];
-        [st appendAttributedString:SWSymbolText(@"photo.on.rectangle.angled", SWFormatCount(left), sf, UIColor.secondaryLabelColor)];
-        [st appendAttributedString:gap];
-        [st appendAttributedString:SWSymbolText(@"trash.fill", SWFormatCount(marked), sf, marked ? UIColor.systemRedColor : UIColor.tertiaryLabelColor)];
-        if (s.queuedCount) {
-            [st appendAttributedString:gap];
-            [st appendAttributedString:SWSymbolText(@"paperplane.fill", SWFormatCount(s.queuedCount), sf, UIColor.systemBlueColor)];
+        NSUInteger keptNow = 0, laterNow = 0;
+        for (NSDictionary *h in self.history) {
+            SWAction act = [h[@"action"] integerValue];
+            if (act == SWActionKeep) keptNow++;
+            if (act == SWActionSkip) laterNow++;
         }
-        self.statusLabel.attributedText = st;
+        NSDictionary *vals = @{@"left": @(left), @"kept": @(keptNow), @"later": @(laterNow), @"trash": @(marked), @"plane": @(s.queuedCount)};
+        for (NSString *k in vals) {
+            NSDictionary *it = self.statusItems[k];
+            NSUInteger n = [vals[k] unsignedIntegerValue];
+            ((UILabel *)it[@"l"]).text = SWFormatCount(n);
+            BOOL hide = n == 0 && ![k isEqualToString:@"left"] && ![k isEqualToString:@"trash"];
+            if (((UIView *)it[@"v"]).hidden != hide) ((UIView *)it[@"v"]).hidden = hide;
+            UIColor *c = n == 0 && [k isEqualToString:@"trash"] ? UIColor.tertiaryLabelColor : it[@"c"];
+            ((UIImageView *)it[@"i"]).tintColor = c;
+            ((UILabel *)it[@"l"]).textColor = c;
+        }
+        self.statusLabel.hidden = YES;
+        self.statusStack.hidden = NO;
+        if (self.pendingPulse) { [self pulse:self.pendingPulse]; self.pendingPulse = nil; }
         self.emptyLabel.hidden = left > 0;
         NSString *base = self.queue.count == 0 && self.category.emptyText ? self.category.emptyText : @"All caught up!";
         self.emptyLabel.text = marked > 0
             ? [NSString stringWithFormat:@"%@\n\nTap Review to delete the %@ you marked.", base, SWPlural(marked, @"item")]
             : base;
     }
-    self.navigationItem.rightBarButtonItem.title = marked ? [NSString stringWithFormat:@"Review (%@)", SWFormatCount(marked)] : @"Review";
-    self.navigationItem.rightBarButtonItem.enabled = marked > 0;
+    SWSetReviewCount(self.navigationItem.rightBarButtonItem, marked);
     self.deleteButton.enabled = self.keepButton.enabled = self.shareButton.enabled = left > 0 && !self.loading;
     self.undoButton.enabled = self.history.count > 0;
 
@@ -3904,36 +4108,24 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.pastLine = past;
 }
 
-// A note of what just happened, over the status line at the top. It fades on its own.
+// What just happened shows as the matching icon at the top growing for a moment.
 - (void)note:(NSString *)text symbol:(NSString *)symbol color:(UIColor *)color {
-    [self.toast removeFromSuperview];
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.userInteractionEnabled = NO;
-    UIFont *f = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    [b setAttributedTitle:SWSymbolText(symbol, text, f, color) forState:UIControlStateNormal];
-    b.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    b.contentEdgeInsets = UIEdgeInsetsMake(6, 16, 6, 16);
-    b.layer.cornerRadius = 17;
-    b.layer.shadowColor = UIColor.blackColor.CGColor;
-    b.layer.shadowOpacity = 0.25;
-    b.layer.shadowRadius = 10;
-    b.layer.shadowOffset = CGSizeMake(0, 4);
-    [b sizeToFit];
-    CGFloat W = self.view.bounds.size.width;
-    CGFloat w = MIN(b.bounds.size.width, W - 40), h = 34;
-    b.frame = CGRectMake((W - w) / 2, CGRectGetMidY(self.statusLabel.frame) - h / 2, w, h);
-    b.alpha = 0;
-    b.transform = CGAffineTransformMakeScale(0.9, 0.9);
-    [self.view addSubview:b];
-    self.toast = b;
-    [UIView animateWithDuration:0.2 animations:^{ b.alpha = 1; b.transform = CGAffineTransformIdentity; self.statusLabel.alpha = 0; }];
-    __weak UIButton *wb = b;
-    __weak typeof(self) w2 = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!wb || w2.toast != wb) return; // a newer note replaced it
-        [UIView animateWithDuration:0.3 animations:^{ wb.alpha = 0; w2.statusLabel.alpha = 1; }
-                         completion:^(BOOL f2) { [wb removeFromSuperview]; }];
-    });
+    self.pendingPulse = [symbol hasPrefix:@"trash"] ? @"trash" : [symbol hasPrefix:@"checkmark"] ? @"kept"
+                      : [symbol hasPrefix:@"clock"] ? @"later" : @"plane";
+}
+
+- (void)pulse:(NSString *)key {
+    UIView *iv = self.statusItems[key][@"i"];
+    if (!iv || ((UIView *)self.statusItems[key][@"v"]).hidden) return;
+    [iv.layer removeAllAnimations];
+    iv.transform = CGAffineTransformIdentity;
+    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        iv.transform = CGAffineTransformMakeScale(2.0, 2.0);
+    } completion:^(BOOL f) {
+        [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.42 initialSpringVelocity:0 options:0 animations:^{
+            iv.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }];
 }
 
 - (void)noteDrop:(NSString *)album {
@@ -4302,6 +4494,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 - (void)cardTapped:(UITapGestureRecognizer *)g {
     if (g.view != self.topCard) return;
     if (self.picking) { [self cancelPick]; return; }
+    if (self.topCard.zoomed) { [self.topCard resetZoom:YES]; return; } // tap a zoomed photo to zoom back out
     if (self.animating || !self.topCard.asset || [self.topCard handleTap]) return;
     // A still photo: open it full screen to zoom around.
     SWPhotoViewer *v = [SWPhotoViewer new];
@@ -5371,7 +5564,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     self.navigationController.navigationBar.prefersLargeTitles = NO;
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.navigationItem.backButtonDisplayMode = UINavigationItemBackButtonDisplayModeMinimal;
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Review" style:UIBarButtonItemStyleDone target:self action:@selector(openReview)];
+    self.navigationItem.rightBarButtonItem = SWReviewItem(self, @selector(openReview));
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] style:UIBarButtonItemStylePlain target:nil action:nil];
     UIBarButtonItem *browse = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"photo.on.rectangle.angled"]
         style:UIBarButtonItemStylePlain target:self action:@selector(openLibrary)];
@@ -5607,12 +5800,11 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 - (void)updateChrome {
     SWStore *s = SWStore.shared;
     NSUInteger marked = s.trash.count;
-    self.navigationItem.rightBarButtonItem.title = marked ? [NSString stringWithFormat:@"Review (%@)", SWFormatCount(marked)] : @"Review";
-    self.navigationItem.rightBarButtonItem.enabled = marked > 0;
+    SWSetReviewCount(self.navigationItem.rightBarButtonItem, marked);
 
     NSUInteger q = s.queuedCount;
     NSArray<NSString *> *albums = s.queuedAlbums;
-    self.postButton.hidden = q == 0;
+    self.postButton.hidden = YES || q == 0; // the waiting count lives on the sorting screen and in Review
     if (q) {
         NSString *t = albums.count == 1 ? [NSString stringWithFormat:@"%@ waiting for %@", SWFormatCount(q), SWAlbumName(albums[0])]
                                         : [NSString stringWithFormat:@"%@ waiting for %lu shared albums", SWFormatCount(q), (unsigned long)albums.count];
