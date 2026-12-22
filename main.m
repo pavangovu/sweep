@@ -248,7 +248,7 @@ static UIButton *SWMakePill(NSString *symbol, UIColor *color) {
 
 #pragma mark - Album picker (visual)
 
-static void SWRunSelfTest(UIWindow *win);
+static void SWRunSelfTest(UIWindow *win) __attribute__((unused));
 static UIBarButtonItem *SWReviewItem(id target, SEL action) {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
@@ -1817,6 +1817,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 @property (nonatomic, strong) UIScrollView *zoomScroll;
 @property (nonatomic, copy) void (^zoomBegan)(void);
 @property (nonatomic, copy) void (^zoomEnded)(void);
+@property (nonatomic, copy) void (^zoomSettled)(void);
 - (void)resetZoom:(BOOL)animated;
 - (void)showAsset:(nullable PHAsset *)asset caption:(nullable NSString *)caption;
 - (void)setDrag:(CGPoint)d;
@@ -2045,6 +2046,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     if (!animated || now.size.width < 1) {
         for (UIView *c in [self zoomChrome]) c.alpha = 1;
         tidy(YES);
+        if (self.zoomSettled) self.zoomSettled();
         return;
     }
     // Start the photo where it was, then let it settle into the card in one smooth motion.
@@ -2056,6 +2058,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
         self.imageView.transform = CGAffineTransformIdentity;
     } completion:^(BOOL f) {
         tidy(f);
+        if (self.zoomSettled) self.zoomSettled();
         [UIView animateWithDuration:0.18 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 1; }];
     }];
 }
@@ -3679,6 +3682,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *statusItems;
 @property (nonatomic, copy) NSString *pendingPulse;
 @property (nonatomic, strong) UIView *zoomDim;
+@property (nonatomic) NSUInteger zoomIndex;
 @property (nonatomic, strong) UIScrollView *trayScroll;
 @property (nonatomic) BOOL picking;
 @property (nonatomic, strong) UILabel *hoverDate;
@@ -3903,7 +3907,10 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             wz.dragging = NO;
             wz.pastLine = NO;
             [wc setDrag:CGPointZero];
+            wz.zoomIndex = [wz.view.subviews indexOfObject:wc];
             [wz.view bringSubviewToFront:wc];
+            wz.zoomDim.frame = wz.view.bounds;
+            wz.backCard.hidden = YES; // nothing behind the zoomed photo
             [UIView animateWithDuration:0.2 animations:^{
                 wz.glow.alpha = 0;
                 wc.layer.shadowOpacity = 0;
@@ -3915,7 +3922,14 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             [wz.view insertSubview:wz.zoomDim belowSubview:wc];
         };
         c.zoomEnded = ^{
-            [UIView animateWithDuration:0.35 animations:^{ wz.zoomDim.alpha = 0; wc.layer.shadowOpacity = 0.22; wz.navigationController.navigationBar.alpha = 1; }];
+            [UIView animateWithDuration:0.42 animations:^{ wz.zoomDim.alpha = 0; wc.layer.shadowOpacity = 0.22; wz.navigationController.navigationBar.alpha = 1; }];
+        };
+        c.zoomSettled = ^{
+            // Put the card back in its place in the stack, so the top bar and counts sit above it again.
+            NSUInteger i = wz.zoomIndex;
+            if (i != NSNotFound && i < wz.view.subviews.count) [wz.view insertSubview:wc atIndex:(NSInteger)i];
+            wz.zoomIndex = NSNotFound;
+            wz.backCard.hidden = wz.backCard.asset == nil;
         };
     }
     self.zoomDim = [[UIView alloc] initWithFrame:self.view.bounds];
@@ -3924,6 +3938,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.zoomDim.userInteractionEnabled = NO;
     self.zoomDim.alpha = 0;
     [self.view addSubview:self.zoomDim];
+    self.zoomIndex = NSNotFound;
 
     [self refreshUI];
     [self reload];
@@ -5988,10 +6003,17 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     self.table.contentInset = inset;
 
     __weak typeof(self) w = self;
-    UIAction *reset = [UIAction actionWithTitle:[NSString stringWithFormat:@"Show %@ again", SWPlural(s.kept.count, @"kept photo")]
-                                          image:[UIImage systemImageNamed:@"arrow.counterclockwise"] identifier:nil handler:^(UIAction *x) {
-        [s.kept removeAllObjects]; [s save]; [w refreshCounts]; [w updateChrome];
+    UIAction *reset = [UIAction actionWithTitle:@"Reset" image:[UIImage systemImageNamed:@"arrow.counterclockwise"] identifier:nil handler:^(UIAction *x) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Are you sure?"
+            message:[NSString stringWithFormat:@"%@ go back in the pile to sort again.", SWPlural(s.kept.count, @"kept photo")]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *y) {
+            [s.kept removeAllObjects]; [s save]; [w refreshCounts]; [w updateChrome];
+        }]];
+        [w presentViewController:ac animated:YES completion:nil];
     }];
+    reset.attributes = UIMenuElementAttributesDestructive;
     if (s.kept.count == 0) reset.attributes = UIMenuElementAttributesDisabled;
     NSMutableArray<UIMenuElement *> *clearItems = [NSMutableArray array];
     for (NSString *name in albums) {
@@ -6008,14 +6030,10 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     UIAction *info = [UIAction actionWithTitle:freed image:[UIImage systemImageNamed:@"sparkles"] identifier:nil handler:^(UIAction *x) {}];
     info.attributes = UIMenuElementAttributesDisabled;
     UIAction *stats = [UIAction actionWithTitle:@"Stats" image:[UIImage systemImageNamed:@"chart.bar.fill"] identifier:nil handler:^(UIAction *x) { [w openStats]; }];
-    UIAction *keptPage = [UIAction actionWithTitle:@"Kept photos…" image:[UIImage systemImageNamed:@"checkmark.circle"] identifier:nil handler:^(UIAction *x) { [w openKept]; }];
+    UIAction *keptPage = [UIAction actionWithTitle:@"Kept photos" image:[UIImage systemImageNamed:@"checkmark.circle"] identifier:nil handler:^(UIAction *x) { [w openKept]; }];
     if (s.kept.count == 0) keptPage.attributes = UIMenuElementAttributesDisabled;
-    UIAction *test = [UIAction actionWithTitle:@"Run self-test" image:[UIImage systemImageNamed:@"stethoscope"] identifier:nil handler:^(UIAction *x) {
-        SWRunSelfTest(w.view.window);
-    }];
     NSMutableArray<UIMenuElement *> *menuItems = [NSMutableArray arrayWithObjects:info, stats, keptPage, reset, nil];
     if (clearItems.count) [menuItems addObject:clearShared];
-    [menuItems addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[test]]];
     self.navigationItem.leftBarButtonItem.menu = [UIMenu menuWithTitle:@"" children:menuItems];
 }
 
