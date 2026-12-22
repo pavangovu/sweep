@@ -2164,7 +2164,7 @@ static NSString *SWClock(double t) {
     if (!asset) return;
 
     static NSDateFormatter *df;
-    if (!df) { df = [NSDateFormatter new]; df.dateStyle = NSDateFormatterMediumStyle; df.timeStyle = NSDateFormatterShortStyle; }
+    if (!df) { df = [NSDateFormatter new]; df.dateStyle = NSDateFormatterMediumStyle; df.timeStyle = NSDateFormatterNoStyle; }
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if (asset.creationDate) [parts addObject:[df stringFromDate:asset.creationDate]];
     if (caption.length) [parts addObject:caption];
@@ -2291,22 +2291,29 @@ static NSString *SWClock(double t) {
         _check.tintColor = UIColor.systemBlueColor;
         _check.backgroundColor = UIColor.whiteColor;
         _check.layer.cornerRadius = 11;
+        _check.layer.shadowOpacity = 0.3;
         _check.clipsToBounds = YES;
         _check.hidden = YES;
         [self.contentView addSubview:_check];
     }
     return self;
 }
-- (void)setSelected:(BOOL)selected {
-    [super setSelected:selected];
-    BOOL on = selected && self.selectable;
-    self.check.hidden = !on;
-    self.imageView.alpha = on ? 0.6 : 1;
+- (void)setSelected:(BOOL)selected { [super setSelected:selected]; [self updateCheck]; }
+- (void)setSelectable:(BOOL)selectable { _selectable = selectable; [self updateCheck]; }
+- (void)updateCheck {
+    BOOL on = self.selected && self.selectable;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold];
+    self.check.hidden = !self.selectable;
+    self.check.image = [UIImage systemImageNamed:on ? @"checkmark.circle.fill" : @"circle" withConfiguration:cfg];
+    self.check.tintColor = on ? UIColor.systemBlueColor : UIColor.whiteColor;
+    self.check.backgroundColor = on ? UIColor.whiteColor : [UIColor colorWithWhite:0 alpha:0.25];
+    self.imageView.alpha = on ? 0.55 : 1;
+    self.contentView.layer.borderWidth = on ? 3 : 0;
+    self.contentView.layer.borderColor = UIColor.systemBlueColor.CGColor;
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
-    self.check.hidden = YES;
-    self.imageView.alpha = 1;
+    [self updateCheck];
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -2322,6 +2329,69 @@ static NSString *SWClock(double t) {
 }
 @end
 
+@interface SWDragSelect : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) UICollectionView *cv;
+@property (nonatomic, copy) BOOL (^active)(void);
+@property (nonatomic, copy) void (^changed)(void);
+@property (nonatomic, strong) NSIndexPath *start;
+@property (nonatomic) BOOL selecting;
+@property (nonatomic, strong) NSSet<NSIndexPath *> *before;
+@end
+
+@implementation SWDragSelect
++ (instancetype)attachTo:(UICollectionView *)cv active:(BOOL (^)(void))active changed:(void (^)(void))changed {
+    SWDragSelect *d = [SWDragSelect new];
+    d.cv = cv; d.active = active; d.changed = changed;
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:d action:@selector(pan:)];
+    pan.delegate = d;
+    pan.maximumNumberOfTouches = 1;
+    [cv addGestureRecognizer:pan];
+    [cv.panGestureRecognizer requireGestureRecognizerToFail:pan];
+    return d;
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIPanGestureRecognizer *)g {
+    if (!self.active || !self.active()) return NO;
+    CGPoint v = [g velocityInView:self.cv];
+    return fabs(v.x) > fabs(v.y) && [self.cv indexPathForItemAtPoint:[g locationInView:self.cv]] != nil;
+}
+- (NSInteger)flat:(NSIndexPath *)ip {
+    NSInteger n = 0;
+    for (NSInteger sct = 0; sct < ip.section; sct++) n += [self.cv numberOfItemsInSection:sct];
+    return n + ip.item;
+}
+- (void)pan:(UIPanGestureRecognizer *)g {
+    CGPoint pt = [g locationInView:self.cv];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.start = [self.cv indexPathForItemAtPoint:pt];
+        self.before = [NSSet setWithArray:self.cv.indexPathsForSelectedItems ?: @[]];
+        self.selecting = ![self.before containsObject:self.start]; // start on a picked photo to un-pick
+        [[UISelectionFeedbackGenerator new] selectionChanged];
+    }
+    if (!self.start || (g.state != UIGestureRecognizerStateBegan && g.state != UIGestureRecognizerStateChanged)) return;
+    // Scroll on its own near the top or bottom edge.
+    CGFloat yIn = pt.y - self.cv.contentOffset.y, h = self.cv.bounds.size.height;
+    CGPoint off = self.cv.contentOffset;
+    CGFloat maxY = MAX(-self.cv.adjustedContentInset.top, self.cv.contentSize.height - h + self.cv.adjustedContentInset.bottom);
+    if (yIn < 70) off.y = MAX(-self.cv.adjustedContentInset.top, off.y - 14);
+    else if (yIn > h - 70) off.y = MIN(maxY, off.y + 14);
+    if (off.y != self.cv.contentOffset.y) { self.cv.contentOffset = off; pt = [g locationInView:self.cv]; }
+    NSIndexPath *cur = [self.cv indexPathForItemAtPoint:pt];
+    if (!cur) return;
+    NSInteger a = [self flat:self.start], b = [self flat:cur], lo = MIN(a, b), hi = MAX(a, b), i = 0;
+    for (NSInteger sct = 0; sct < self.cv.numberOfSections; sct++) {
+        NSInteger n = [self.cv numberOfItemsInSection:sct];
+        for (NSInteger it = 0; it < n; it++, i++) {
+            NSIndexPath *ip = [NSIndexPath indexPathForItem:it inSection:sct];
+            BOOL want = (i >= lo && i <= hi) ? self.selecting : [self.before containsObject:ip];
+            BOOL has = [self.cv.indexPathsForSelectedItems containsObject:ip];
+            if (want && !has) [self.cv selectItemAtIndexPath:ip animated:NO scrollPosition:UICollectionViewScrollPositionNone];
+            else if (!want && has) [self.cv deselectItemAtIndexPath:ip animated:NO];
+        }
+    }
+    if (self.changed) self.changed();
+}
+@end
+
 @interface SWPhotoViewer : UIViewController
 @property (nonatomic, strong) PHAsset *asset;
 @end
@@ -2334,6 +2404,9 @@ static NSString *SWClock(double t) {
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic) BOOL selecting;
 @property (nonatomic, strong) UIBarButtonItem *keepItem;
+@property (nonatomic, strong) UIBarButtonItem *allItem;
+@property (nonatomic, strong) UIBarButtonItem *delItem;
+@property (nonatomic, strong) SWDragSelect *drag;
 @end
 
 @implementation SWReviewViewController
@@ -2421,21 +2494,47 @@ static NSString *SWClock(double t) {
     SWNavItem(self).rightBarButtonItem = self.assets.count == 0 ? nil
         : SWSelectItem(self, @selector(toggleSelect), self.selecting);
     NSUInteger n = self.collectionView.indexPathsForSelectedItems.count;
-    if (!self.keepItem) self.keepItem = [[UIBarButtonItem alloc] initWithTitle:@"Keep" style:UIBarButtonItemStyleDone target:self action:@selector(keepSelected)];
+    if (!self.keepItem) {
+        self.keepItem = [[UIBarButtonItem alloc] initWithTitle:@"Keep" style:UIBarButtonItemStyleDone target:self action:@selector(keepSelected)];
+        self.allItem = [[UIBarButtonItem alloc] initWithTitle:@"Select All" style:UIBarButtonItemStylePlain target:self action:@selector(selectAll)];
+        self.delItem = [[UIBarButtonItem alloc] initWithTitle:@"Delete" style:UIBarButtonItemStyleDone target:self action:@selector(deleteTapped)];
+        self.delItem.tintColor = UIColor.systemRedColor;
+    }
+    BOOL all = n > 0 && n == self.assets.count;
+    self.allItem.title = all ? @"Deselect All" : @"Select All";
     self.keepItem.title = n ? [NSString stringWithFormat:@"Keep %@", SWFormatCount(n)] : @"Keep";
-    self.keepItem.enabled = n > 0;
+    self.delItem.title = n ? [NSString stringWithFormat:@"Delete %@", SWFormatCount(n)] : @"Delete";
+    self.keepItem.enabled = self.delItem.enabled = n > 0;
+    SWNavItem(self).prompt = self.selecting ? (n ? [NSString stringWithFormat:@"%@ selected", SWFormatCount(n)] : @"Tap or drag across photos") : nil;
     UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    self.toolbarItems = @[flex, self.keepItem, flex];
+    self.toolbarItems = @[self.allItem, flex, self.keepItem, flex, self.delItem];
     if (self.parentViewController && self.parentViewController != self.navigationController)
         self.parentViewController.toolbarItems = self.toolbarItems;
     [self.navigationController setToolbarHidden:!self.selecting animated:YES];
     self.deleteButton.hidden = self.selecting;
 }
 
-- (void)toggleSelect {
-    self.selecting = !self.selecting;
-    self.collectionView.allowsMultipleSelection = self.selecting;
-    if (!self.selecting) for (NSIndexPath *ip in self.collectionView.indexPathsForSelectedItems) [self.collectionView deselectItemAtIndexPath:ip animated:NO];
+- (void)setSelectMode:(BOOL)on {
+    self.selecting = on;
+    if (!on) for (NSIndexPath *ip in self.collectionView.indexPathsForSelectedItems) [self.collectionView deselectItemAtIndexPath:ip animated:NO];
+    self.collectionView.allowsMultipleSelection = on;
+    for (UICollectionViewCell *c in self.collectionView.visibleCells) if ([c isKindOfClass:SWThumbCell.class]) ((SWThumbCell *)c).selectable = on;
+    if (!self.drag) {
+        __weak typeof(self) w = self;
+        self.drag = [SWDragSelect attachTo:self.collectionView active:^BOOL{ return w.selecting; } changed:^{ [w updateSelectUI]; }];
+    }
+    [self updateSelectUI];
+}
+
+- (void)toggleSelect { [self setSelectMode:!self.selecting]; }
+
+- (void)selectAll {
+    BOOL all = self.collectionView.indexPathsForSelectedItems.count == self.assets.count;
+    for (NSUInteger i = 0; i < self.assets.count; i++) {
+        NSIndexPath *ip = [NSIndexPath indexPathForItem:(NSInteger)i inSection:0];
+        if (all) [self.collectionView deselectItemAtIndexPath:ip animated:NO];
+        else [self.collectionView selectItemAtIndexPath:ip animated:NO scrollPosition:UICollectionViewScrollPositionNone];
+    }
     [self updateSelectUI];
 }
 
@@ -2454,8 +2553,7 @@ static NSString *SWClock(double t) {
     [s save];
     [self.assets removeObjectsAtIndexes:gone];
     [self.collectionView deleteItemsAtIndexPaths:ips];
-    self.selecting = NO;
-    self.collectionView.allowsMultipleSelection = NO;
+    [self setSelectMode:NO];
     [self refresh];
 }
 
@@ -2475,6 +2573,7 @@ static NSString *SWClock(double t) {
     PHAsset *a = self.assets[ip.item];
     cell.assetID = a.localIdentifier;
     cell.imageView.image = nil;
+    cell.selectable = self.selecting;
     cell.badge.attributedText = SWThumbBadge(a);
     SWStore *st = SWStore.shared;
     NSString *album = st.batches[st.postedTo[a.localIdentifier]][@"album"];
@@ -2504,8 +2603,12 @@ static NSString *SWClock(double t) {
 }
 
 - (void)deleteTapped {
-    NSArray<PHAsset *> *all = [self.assets copy];
+    NSMutableArray<PHAsset *> *picked = [NSMutableArray array];
+    if (self.selecting)
+        for (NSIndexPath *ip in [self.collectionView.indexPathsForSelectedItems sortedArrayUsingSelector:@selector(compare:)]) [picked addObject:self.assets[ip.item]];
+    NSArray<PHAsset *> *all = picked.count ? [picked copy] : [self.assets copy];
     if (!all.count) return;
+    if (self.selecting) [self setSelectMode:NO];
     self.deleteButton.enabled = NO;
     [self.deleteButton setTitle:@"Checking shared albums…" forState:UIControlStateNormal];
 
@@ -3110,6 +3213,11 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
 
 - (void)toggleSelect {
     self.selecting = !self.selecting;
+    if (!objc_getAssociatedObject(self, "drag")) {
+        __weak typeof(self) w = self;
+        objc_setAssociatedObject(self, "drag", [SWDragSelect attachTo:self.collectionView active:^BOOL{ return w.selecting; }
+            changed:^{ [w updateSelectUI]; }], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     for (NSIndexPath *ip in self.collectionView.indexPathsForSelectedItems) [self.collectionView deselectItemAtIndexPath:ip animated:NO];
     self.collectionView.allowsMultipleSelection = self.selecting;
     for (UICollectionViewCell *c in self.collectionView.visibleCells) if ([c isKindOfClass:SWThumbCell.class]) ((SWThumbCell *)c).selectable = self.selecting;
@@ -3403,7 +3511,7 @@ typedef NS_ENUM(NSInteger, SWBucketKind) { SWBucketAlbum, SWBucketNew, SWBucketM
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.seg = [[UISegmentedControl alloc] initWithItems:@[@"Delete", @"Shared Albums"]];
+    self.seg = [[UISegmentedControl alloc] initWithItems:@[@"Delete", @"Shared"]];
     self.seg.selectedSegmentIndex = self.tab;
     UIFont *f = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     [self.seg setTitleTextAttributes:@{NSFontAttributeName: f, NSForegroundColorAttributeName: UIColor.secondaryLabelColor} forState:UIControlStateNormal];
@@ -3528,6 +3636,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 @property (nonatomic, strong) NSDictionary<NSString *, NSString *> *captions;
 @property (nonatomic) NSInteger index;
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *history;
+@property (nonatomic) NSUInteger carriedKept, carriedLater;
 @property (nonatomic, strong) SWCardView *topCard;
 @property (nonatomic, strong) SWCardView *backCard;
 @property (nonatomic, strong) UILabel *statusLabel;
@@ -3967,6 +4076,11 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             w.queue = res[@"queue"];
             w.captions = res[@"captions"];
             w.index = 0;
+            for (NSDictionary *h in w.history) {
+                SWAction act = [h[@"action"] integerValue];
+                if (act == SWActionKeep) w.carriedKept++;
+                if (act == SWActionSkip) w.carriedLater++;
+            }
             [w.history removeAllObjects];
             w.loading = NO;
             w.loadedOnce = YES;
@@ -3990,7 +4104,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     NSUInteger left = self.queue.count > (NSUInteger)self.index ? self.queue.count - self.index : 0;
     NSUInteger marked = s.trash.count;
     if (!self.loading) {
-        NSUInteger keptNow = 0, laterNow = 0;
+        NSUInteger keptNow = self.carriedKept, laterNow = self.carriedLater;
         for (NSDictionary *h in self.history) {
             SWAction act = [h[@"action"] integerValue];
             if (act == SWActionKeep) keptNow++;
