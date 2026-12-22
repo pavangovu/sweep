@@ -264,12 +264,10 @@ static void SWSetReviewCount(UIBarButtonItem *it, NSUInteger n) {
     UIButton *b = (UIButton *)it.customView;
     if (![b isKindOfClass:UIButton.class]) return;
     UIColor *ink = n ? UIColor.whiteColor : UIColor.secondaryLabelColor;
-    [b setImage:[[UIImage systemImageNamed:@"trash.fill" withConfiguration:
-        [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightBold]] imageWithTintColor:ink renderingMode:UIImageRenderingModeAlwaysOriginal] forState:UIControlStateNormal];
-    [b setTitle:n ? [NSString stringWithFormat:@"  Review %@", SWFormatCount(n)] : @"  Review" forState:UIControlStateNormal];
+    [b setTitle:n ? [NSString stringWithFormat:@"Review %@", SWFormatCount(n)] : @"Review" forState:UIControlStateNormal];
     [b setTitleColor:ink forState:UIControlStateNormal];
-    b.backgroundColor = n ? UIColor.systemRedColor : UIColor.tertiarySystemFillColor;
-    b.layer.shadowColor = UIColor.systemRedColor.CGColor;
+    b.backgroundColor = n ? UIColor.systemBlueColor : UIColor.tertiarySystemFillColor;
+    b.layer.shadowColor = UIColor.systemBlueColor.CGColor;
     b.layer.shadowOpacity = n ? 0.55 : 0;
     [b sizeToFit];
     NSInteger old = b.tag;
@@ -279,6 +277,14 @@ static void SWSetReviewCount(UIBarButtonItem *it, NSUInteger n) {
             [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.5 initialSpringVelocity:0 options:0 animations:^{ b.transform = CGAffineTransformIdentity; } completion:nil];
         }];
     }
+}
+
+static UIBarButtonItem *SWSelectItem(id target, SEL action, BOOL selecting) {
+    if (selecting) return [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:target action:action];
+    UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"checkmark.circle"]
+                                                          style:UIBarButtonItemStylePlain target:target action:action];
+    b.accessibilityLabel = @"Select";
+    return b;
 }
 
 // The navigation item to use: the container's when a screen is shown inside one.
@@ -1810,6 +1816,7 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 @property (nonatomic) CGPoint zoomStart;
 @property (nonatomic, strong) UIScrollView *zoomScroll;
 @property (nonatomic, copy) void (^zoomBegan)(void);
+@property (nonatomic, copy) void (^zoomEnded)(void);
 - (void)resetZoom:(BOOL)animated;
 - (void)showAsset:(nullable PHAsset *)asset caption:(nullable NSString *)caption;
 - (void)setDrag:(CGPoint)d;
@@ -1999,21 +2006,35 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 - (void)scrollViewWillBeginZooming:(UIScrollView *)sv withView:(UIView *)v {
     if (self.zoomed) return;
     self.zoomed = YES;
+    sv.clipsToBounds = NO; // let it spill over the whole screen
+    self.imageView.layer.cornerRadius = 0;
+    self.imageView.backgroundColor = UIColor.clearColor;
     if (self.zoomBegan) self.zoomBegan();
     [UIView animateWithDuration:0.15 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 0; }];
 }
 
 - (void)scrollViewDidEndZooming:(UIScrollView *)sv withView:(UIView *)v atScale:(CGFloat)scale {
-    if (scale <= 1.02) [self resetZoom:YES];
-    else sv.panGestureRecognizer.enabled = YES; // now one finger moves around the zoomed photo
+    [self resetZoom:YES]; // let go and it springs back into the card
 }
 
 - (void)resetZoom:(BOOL)animated {
-    self.zoomScroll.panGestureRecognizer.enabled = NO;
-    if (self.zoomScroll.zoomScale > 1.001) [self.zoomScroll setZoomScale:1 animated:animated];
+    if (!self.zoomed && self.zoomScroll.zoomScale <= 1.001) return;
     self.zoomed = NO;
-    [UIView animateWithDuration:animated ? 0.2 : 0 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 1; }];
-    [self setNeedsLayout];
+    if (self.zoomEnded) self.zoomEnded();
+    void (^back)(void) = ^{
+        [self.zoomScroll setZoomScale:1 animated:NO];
+        self.zoomScroll.contentOffset = CGPointZero;
+        for (UIView *c in [self zoomChrome]) c.alpha = 1;
+    };
+    void (^tidy)(BOOL) = ^(BOOL f) {
+        if (self.zoomed) return;
+        self.zoomScroll.clipsToBounds = YES;
+        self.imageView.layer.cornerRadius = 22;
+        self.imageView.backgroundColor = UIColor.blackColor;
+        [self setNeedsLayout];
+    };
+    if (!animated) { back(); tidy(YES); return; }
+    [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:back completion:tidy];
 }
 
 - (void)updateMuteIcon {
@@ -2143,7 +2164,7 @@ static NSString *SWClock(double t) {
     if (!asset) return;
 
     static NSDateFormatter *df;
-    if (!df) { df = [NSDateFormatter new]; df.dateStyle = NSDateFormatterMediumStyle; df.timeStyle = NSDateFormatterNoStyle; }
+    if (!df) { df = [NSDateFormatter new]; df.dateStyle = NSDateFormatterMediumStyle; df.timeStyle = NSDateFormatterShortStyle; }
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if (asset.creationDate) [parts addObject:[df stringFromDate:asset.creationDate]];
     if (caption.length) [parts addObject:caption];
@@ -2155,7 +2176,7 @@ static NSString *SWClock(double t) {
         NSString *base = self.infoLabel.text;
         SWPlaceFor(asset, ^(NSString *place) {
             if (!place.length || w.asset != asset) return;
-            w.infoLabel.text = base.length ? [NSString stringWithFormat:@"%@\n%@", base, place] : place;
+            w.infoLabel.text = base.length ? [NSString stringWithFormat:@"%@  ·  %@", base, place] : place;
             w.infoLabel.hidden = NO;
             [w setNeedsLayout];
         });
@@ -2333,7 +2354,7 @@ static NSString *SWClock(double t) {
     [s save];
 
     self.hintLabel = [UILabel new];
-    self.hintLabel.text = @"Changed your mind? Tap Select to keep some. Ones marked → were posted to a shared album and are only deleted once Sweep finds them there.";
+    self.hintLabel.text = @"Changed your mind? Tap ✓ to pick some to keep. Ones marked → were posted to a shared album and are only deleted once Sweep finds them there.";
     self.hintLabel.numberOfLines = 0;
     self.hintLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     self.hintLabel.textColor = UIColor.secondaryLabelColor;
@@ -2398,9 +2419,7 @@ static NSString *SWClock(double t) {
 
 - (void)updateSelectUI {
     SWNavItem(self).rightBarButtonItem = self.assets.count == 0 ? nil
-        : [[UIBarButtonItem alloc] initWithTitle:self.selecting ? @"Done" : @"Select"
-                                           style:self.selecting ? UIBarButtonItemStyleDone : UIBarButtonItemStylePlain
-                                          target:self action:@selector(toggleSelect)];
+        : SWSelectItem(self, @selector(toggleSelect), self.selecting);
     NSUInteger n = self.collectionView.indexPathsForSelectedItems.count;
     if (!self.keepItem) self.keepItem = [[UIBarButtonItem alloc] initWithTitle:@"Keep" style:UIBarButtonItemStyleDone target:self action:@selector(keepSelected)];
     self.keepItem.title = n ? [NSString stringWithFormat:@"Keep %@", SWFormatCount(n)] : @"Keep";
@@ -3077,9 +3096,7 @@ static void SWShareAssets(NSArray<PHAsset *> *assets, UIViewController *vc, UIVi
 
 - (void)updateSelectUI {
     SWNavItem(self).rightBarButtonItem = self.albums.count == 0 ? nil
-        : [[UIBarButtonItem alloc] initWithTitle:self.selecting ? @"Done" : @"Select"
-                                           style:self.selecting ? UIBarButtonItemStyleDone : UIBarButtonItemStylePlain
-                                          target:self action:@selector(toggleSelect)];
+        : SWSelectItem(self, @selector(toggleSelect), self.selecting);
     NSUInteger n = self.collectionView.indexPathsForSelectedItems.count;
     self.title = self.selecting ? (n ? [NSString stringWithFormat:@"%@ Selected", SWFormatCount(n)] : @"Select Photos") : @"Shared Albums";
     self.moveItem.enabled = self.keepItem.enabled = self.deleteItem.enabled = n > 0;
@@ -3386,7 +3403,7 @@ typedef NS_ENUM(NSInteger, SWBucketKind) { SWBucketAlbum, SWBucketNew, SWBucketM
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.seg = [[UISegmentedControl alloc] initWithItems:@[@"To Delete", @"Shared Albums"]];
+    self.seg = [[UISegmentedControl alloc] initWithItems:@[@"Delete", @"Shared Albums"]];
     self.seg.selectedSegmentIndex = self.tab;
     UIFont *f = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     [self.seg setTitleTextAttributes:@{NSFontAttributeName: f, NSForegroundColorAttributeName: UIColor.secondaryLabelColor} forState:UIControlStateNormal];
@@ -3528,6 +3545,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 @property (nonatomic, strong) UIStackView *statusStack;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *statusItems;
 @property (nonatomic, copy) NSString *pendingPulse;
+@property (nonatomic, strong) UIView *zoomDim;
 @property (nonatomic, strong) UIScrollView *trayScroll;
 @property (nonatomic) BOOL picking;
 @property (nonatomic, strong) UILabel *hoverDate;
@@ -3558,8 +3576,6 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     self.history = [NSMutableArray array];
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.navigationItem.rightBarButtonItem = SWReviewItem(self, @selector(openReview));
-
     self.statusLabel = [UILabel new];
     self.statusLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
     self.statusLabel.textColor = UIColor.secondaryLabelColor;
@@ -3573,7 +3589,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.statusItems = [NSMutableDictionary dictionary];
     self.statusStack = [UIStackView new];
     self.statusStack.axis = UILayoutConstraintAxisHorizontal;
-    self.statusStack.spacing = 22;
+    self.statusStack.spacing = 14;
     self.statusStack.alignment = UIStackViewAlignmentCenter;
     self.statusStack.translatesAutoresizingMaskIntoConstraints = NO;
     self.statusStack.hidden = YES;
@@ -3593,10 +3609,13 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
         UIStackView *item = [[UIStackView alloc] initWithArrangedSubviews:@[iv, l]];
         item.spacing = 6;
         item.alignment = UIStackViewAlignmentCenter;
+        item.layoutMargins = UIEdgeInsetsMake(6, 6, 6, 6); // a bigger target to tap
+        item.layoutMarginsRelativeArrangement = YES;
         [self.statusStack addArrangedSubview:item];
+        item.accessibilityIdentifier = d[0];
+        [item addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(statusItemTapped:)]];
         self.statusItems[d[0]] = @{@"v": item, @"i": iv, @"l": l, @"c": d[2]};
     }
-    [self.statusStack addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(statusTapped)]];
     [self.view addSubview:self.statusStack];
     [NSLayoutConstraint activateConstraints:@[
         [self.statusStack.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
@@ -3751,13 +3770,26 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             wz.dragging = NO;
             wz.pastLine = NO;
             [wc setDrag:CGPointZero];
+            [wz.view bringSubviewToFront:wc];
             [UIView animateWithDuration:0.2 animations:^{
                 wz.glow.alpha = 0;
+                wc.layer.shadowOpacity = 0;
                 [wz placeCard:wc back:NO];
                 wz.backCard.transform = CGAffineTransformMakeScale(0.94, 0.94);
+                wz.zoomDim.alpha = 1;
             }];
+            [wz.view insertSubview:wz.zoomDim belowSubview:wc];
+        };
+        c.zoomEnded = ^{
+            [UIView animateWithDuration:0.35 animations:^{ wz.zoomDim.alpha = 0; wc.layer.shadowOpacity = 0.22; }];
         };
     }
+    self.zoomDim = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.zoomDim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.zoomDim.backgroundColor = UIColor.blackColor;
+    self.zoomDim.userInteractionEnabled = NO;
+    self.zoomDim.alpha = 0;
+    [self.view addSubview:self.zoomDim];
 
     [self refreshUI];
     [self reload];
@@ -4030,6 +4062,11 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     [self.navigationController pushViewController:[SWInboxViewController withTab:1] animated:YES];
 }
 
+- (void)statusItemTapped:(UITapGestureRecognizer *)g {
+    if ([g.view.accessibilityIdentifier isEqualToString:@"plane"]) [self postShared];
+    else [self openReview];
+}
+
 - (void)statusTapped {
     if (SWStore.shared.queuedCount) [self postShared];
     else if (SWStore.shared.trash.count) [self openReview];
@@ -4119,10 +4156,10 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     if (!iv || ((UIView *)self.statusItems[key][@"v"]).hidden) return;
     [iv.layer removeAllAnimations];
     iv.transform = CGAffineTransformIdentity;
-    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+    [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         iv.transform = CGAffineTransformMakeScale(2.0, 2.0);
     } completion:^(BOOL f) {
-        [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.42 initialSpringVelocity:0 options:0 animations:^{
+        [UIView animateWithDuration:1.0 delay:0.12 usingSpringWithDamping:0.38 initialSpringVelocity:0 options:0 animations:^{
             iv.transform = CGAffineTransformIdentity;
         } completion:nil];
     }];
