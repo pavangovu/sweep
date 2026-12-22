@@ -225,6 +225,19 @@ static UIColor *SWHex(uint32_t rgb) {
     return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0 green:((rgb >> 8) & 0xFF) / 255.0 blue:(rgb & 0xFF) / 255.0 alpha:1];
 }
 
+// Documents/sweep-startup.txt: when each startup step happened (counts only, nothing personal).
+static void SWStartLog(NSString *line) {
+    static NSDate *t0;
+    if (!t0) t0 = [NSDate date];
+    NSString *path = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:@"sweep-startup.txt"];
+    @synchronized (t0) {
+        NSString *old = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        if (old.length > 20000) old = @"";
+        [[old stringByAppendingFormat:@"%@ +%.1fs %@\n", [NSDate date], -[t0 timeIntervalSinceNow], line]
+            writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+}
+
 static PHFetchResult<PHAsset *> *SWFetch(BOOL ascending, NSPredicate *predicate) {
     PHFetchOptions *o = [PHFetchOptions new];
     o.sortDescriptors = @[[NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:ascending]];
@@ -5655,6 +5668,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 @property (nonatomic, strong) CAShapeLayer *ringTrack, *ring;
 @property (nonatomic, strong) UILabel *ringLabel;
 @property (nonatomic) CGFloat headerProgress;
+@property (nonatomic) BOOL limited, headerProgressShown;
 @end
 
 @implementation SWHomeViewController
@@ -5710,10 +5724,16 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     self.rows = [self baseRowsWithCounts:nil];
     [self updateChrome];
 
+    SWStartLog([NSString stringWithFormat:@"launch, iOS %@, photo access before asking = %ld",
+        UIDevice.currentDevice.systemVersion, (long)[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite]]);
+    self.headerTitle.text = @"Waiting for photo access…";
     [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus st) {
+        SWStartLog([NSString stringWithFormat:@"photo access answer = %ld (3 full, 4 limited, 2 denied)", (long)st]);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (st == PHAuthorizationStatusAuthorized || st == PHAuthorizationStatusLimited) {
                 self.authorized = YES;
+                self.limited = st == PHAuthorizationStatusLimited;
+                self.headerTitle.text = @"Counting your library…";
                 [self backfillStats];
                 NSArray *recent = SWStore.shared.albumChoices;
                 SWWarmAlbums([recent subarrayWithRange:NSMakeRange(0, MIN(recent.count, 8))]);
@@ -5816,6 +5836,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 }
 
 - (void)refreshCounts {
+    SWStartLog(@"counting started");
     SWStore *s = SWStore.shared;
     NSSet *kept = [NSSet setWithArray:s.kept.array];
     NSSet *trash = [NSSet setWithArray:s.trash.array];
@@ -5833,7 +5854,16 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
         NSMutableArray<NSMutableDictionary *> *months = [NSMutableArray array];
         __block NSInteger lastKey = -1;
         PHFetchResult<PHAsset *> *r = SWFetch(NO, nil);
+        NSUInteger all = r.count;
+        SWStartLog([NSString stringWithFormat:@"library has %lu items", (unsigned long)all]);
+        __weak typeof(self) wp = self;
         [r enumerateObjectsUsingBlock:^(PHAsset *a, NSUInteger i, BOOL *stop) {
+            if (i % 3000 == 0 && i && token == wp.refreshToken && !wp.headerProgressShown) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!wp.headerProgressShown)
+                        wp.headerTitle.text = [NSString stringWithFormat:@"Counting… %@ of %@", SWFormatCount(i), SWFormatCount(all)];
+                });
+            }
             NSDate *d = a.creationDate;
             if (!d) return;
             NSString *ident = a.localIdentifier;
@@ -5890,6 +5920,8 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
         if (otdDay) counts[@"otdDay"] = otdDay;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (token != self.refreshToken) return;
+            SWStartLog([NSString stringWithFormat:@"counting done: %lu total, %lu left", (unsigned long)totalAll, (unsigned long)leftAll]);
+            self.headerProgressShown = YES;
             self.rows = [self baseRowsWithCounts:counts];
             [self updateHeaderTotal:totalAll left:leftAll];
             [self.table reloadData];
@@ -6075,7 +6107,8 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     self.headerProgress = total ? (CGFloat)sorted / total : 0;
     self.headerTitle.text = left == 0 && total ? @"Everything's sorted 🎉"
         : [NSString stringWithFormat:@"%@ left to sort", SWFormatCount(left)];
-    self.headerDetail.text = [NSString stringWithFormat:@"%@ of %@ done", SWFormatCount(sorted), SWFormatCount(total)];
+    self.headerDetail.text = self.limited ? [NSString stringWithFormat:@"%@ of %@ done · limited access", SWFormatCount(sorted), SWFormatCount(total)]
+                                          : [NSString stringWithFormat:@"%@ of %@ done", SWFormatCount(sorted), SWFormatCount(total)];
     int pct = (int)floor(self.headerProgress * 100);
     self.ringLabel.text = sorted > 0 && pct == 0 ? @"<1%" : [NSString stringWithFormat:@"%d%%", pct];
     CGFloat to = sorted > 0 ? MAX(0.02, self.headerProgress) : 0; // a sliver once you've started
