@@ -1718,9 +1718,10 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 @property (nonatomic) CGPoint zoomStart;
 @property (nonatomic, strong) UIScrollView *zoomScroll;
 @property (nonatomic, copy) void (^zoomBegan)(void);
-@property (nonatomic, copy) void (^zoomEnded)(void);
-@property (nonatomic, copy) void (^zoomSettled)(void);
 @property (nonatomic, strong) UIView *scrim;
+@property (nonatomic, strong) UIView *liftShade;
+@property (nonatomic, strong) UIImageView *lifted;
+@property (nonatomic) CGPoint liftCenter, liftStart;
 - (void)resetZoom:(BOOL)animated;
 - (void)showAsset:(nullable PHAsset *)asset caption:(nullable NSString *)caption;
 - (void)setDrag:(CGPoint)d;
@@ -1777,8 +1778,9 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
         _zoomScroll = [UIScrollView new];
         _zoomScroll.delegate = self;
         _zoomScroll.minimumZoomScale = 1;
-        _zoomScroll.maximumZoomScale = 6;
-        _zoomScroll.bouncesZoom = YES;
+        _zoomScroll.maximumZoomScale = 1; // zooming is done by the lifted copy below
+        _zoomScroll.bouncesZoom = NO;
+        _zoomScroll.pinchGestureRecognizer.enabled = NO;
         _zoomScroll.clipsToBounds = YES;
         _zoomScroll.layer.cornerRadius = 22;
         _zoomScroll.showsHorizontalScrollIndicator = _zoomScroll.showsVerticalScrollIndicator = NO;
@@ -1786,6 +1788,8 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
         _zoomScroll.panGestureRecognizer.enabled = NO; // one finger swipes the card until you zoom in
         [_zoomScroll addSubview:_imageView];
         [self addSubview:_zoomScroll];
+        UIPinchGestureRecognizer *pz = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(liftPinch:)];
+        [self addGestureRecognizer:pz];
 
         _mediaClip = [UIView new];
         _mediaClip.clipsToBounds = YES;
@@ -1930,56 +1934,66 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)sv { return self.imageView; }
 
-- (NSArray<UIView *> *)zoomChrome { return @[self.infoLabel, self.typeLabel, self.muteIcon, self.seekBar, self.sendButton, self.mediaClip, self.scrim]; }
 
-- (void)scrollViewWillBeginZooming:(UIScrollView *)sv withView:(UIView *)v {
-    if (self.zoomed) return;
-    self.zoomed = YES;
-    sv.clipsToBounds = NO; // let it spill over the whole screen
-    self.imageView.layer.cornerRadius = 0;
-    self.imageView.backgroundColor = UIColor.clearColor;
-    if (self.zoomBegan) self.zoomBegan();
-    [UIView animateWithDuration:0.15 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 0; }];
+// The rectangle the photo fills inside the card (it's letterboxed to fit).
+- (CGRect)photoRect {
+    if (self.asset.pixelWidth > 0 && self.asset.pixelHeight > 0)
+        return AVMakeRectWithAspectRatioInsideRect(CGSizeMake(self.asset.pixelWidth, self.asset.pixelHeight), self.bounds);
+    return self.bounds;
 }
 
-- (void)scrollViewDidEndZooming:(UIScrollView *)sv withView:(UIView *)v atScale:(CGFloat)scale {
-    [self resetZoom:YES]; // let go and it springs back into the card
+- (void)liftPinch:(UIPinchGestureRecognizer *)g {
+    UIWindow *win = self.window;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        if (!win || !self.imageView.image || self.lifted) return;
+        self.zoomed = YES;
+        if (self.zoomBegan) self.zoomBegan();
+        if (!self.zoomed) return; // the screen said no (e.g. mid-swipe)
+        self.liftShade = [[UIView alloc] initWithFrame:win.bounds];
+        self.liftShade.backgroundColor = UIColor.blackColor;
+        self.liftShade.alpha = 0;
+        self.liftShade.userInteractionEnabled = NO;
+        [win addSubview:self.liftShade];
+        self.lifted = [[UIImageView alloc] initWithImage:self.imageView.image];
+        self.lifted.contentMode = UIViewContentModeScaleAspectFill;
+        self.lifted.clipsToBounds = YES;
+        self.lifted.frame = [self convertRect:[self photoRect] toView:win];
+        [win addSubview:self.lifted];
+        self.liftCenter = self.lifted.center;
+        self.liftStart = [g locationInView:win];
+        return;
+    }
+    if (!self.lifted) return;
+    if (g.state == UIGestureRecognizerStateChanged) {
+        CGFloat sc = MAX(0.85, g.scale);
+        CGPoint pt = [g locationInView:win];
+        // Zoom around the fingers and follow them as they move.
+        self.lifted.transform = CGAffineTransformMakeScale(sc, sc);
+        self.lifted.center = CGPointMake(pt.x + (self.liftCenter.x - self.liftStart.x) * sc,
+                                         pt.y + (self.liftCenter.y - self.liftStart.y) * sc);
+        self.liftShade.alpha = MIN(1, MAX(0, (sc - 1) * 5));
+        return;
+    }
+    // Let go: spring back into the card, then hand the screen back.
+    UIView *shade = self.liftShade, *img = self.lifted;
+    CGPoint home = self.liftCenter;
+    [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0 options:0 animations:^{
+        img.transform = CGAffineTransformIdentity;
+        img.center = home;
+        shade.alpha = 0;
+    } completion:^(BOOL f) {
+        [img removeFromSuperview];
+        [shade removeFromSuperview];
+        if (self.lifted == (UIImageView *)img) { self.lifted = nil; self.liftShade = nil; self.zoomed = NO; }
+    }];
 }
 
 - (void)resetZoom:(BOOL)animated {
-    if (!self.zoomed && self.zoomScroll.zoomScale <= 1.001) return;
+    [self.lifted removeFromSuperview];
+    [self.liftShade removeFromSuperview];
+    self.lifted = nil;
+    self.liftShade = nil;
     self.zoomed = NO;
-    if (self.zoomEnded) self.zoomEnded();
-    void (^tidy)(BOOL) = ^(BOOL f) {
-        if (self.zoomed) return;
-        self.zoomScroll.clipsToBounds = YES;
-        self.imageView.layer.cornerRadius = 22;
-        self.imageView.backgroundColor = UIColor.blackColor;
-    };
-    // Where the zoomed photo sits on screen right now, in the card's coordinates.
-    CGRect now = [self.zoomScroll convertRect:self.imageView.frame toView:self];
-    [self.zoomScroll setZoomScale:1 animated:NO];
-    self.zoomScroll.contentOffset = CGPointZero;
-    self.zoomScroll.frame = self.bounds;
-    self.imageView.frame = self.zoomScroll.bounds;
-    if (!animated || now.size.width < 1) {
-        for (UIView *c in [self zoomChrome]) c.alpha = 1;
-        tidy(YES);
-        if (self.zoomSettled) self.zoomSettled();
-        return;
-    }
-    // Start the photo where it was, then let it settle into the card in one smooth motion.
-    CGRect home = self.imageView.frame;
-    CGFloat sc = now.size.width / home.size.width;
-    self.imageView.transform = CGAffineTransformMake(sc, 0, 0, sc, CGRectGetMidX(now) - CGRectGetMidX(home), CGRectGetMidY(now) - CGRectGetMidY(home));
-    [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0
-                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
-        self.imageView.transform = CGAffineTransformIdentity;
-    } completion:^(BOOL f) {
-        tidy(f);
-        if (self.zoomSettled) self.zoomSettled();
-        [UIView animateWithDuration:0.1 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 1; }];
-    }];
 }
 
 - (void)updateMuteIcon {
@@ -3605,8 +3619,6 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 @property (nonatomic, strong) UIStackView *statusStack;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *statusItems;
 @property (nonatomic, copy) NSString *pendingPulse;
-@property (nonatomic, strong) UIView *zoomDim;
-@property (nonatomic, strong) NSMapTable<UIView *, NSNumber *> *zoomFaded;
 @property (nonatomic, strong) UIScrollView *trayScroll;
 @property (nonatomic) BOOL picking;
 @property (nonatomic, strong) UILabel *hoverDate;
@@ -3750,7 +3762,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 
     UILayoutGuide *g = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [self.statusLabel.topAnchor constraintEqualToAnchor:g.topAnchor constant:14], // room for the icons to bounce
+        [self.statusLabel.topAnchor constraintEqualToAnchor:g.topAnchor constant:6],
         [self.statusLabel.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:60],
         [self.statusLabel.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-60],
         [self.topBar.topAnchor constraintEqualToAnchor:self.statusLabel.bottomAnchor constant:8],
@@ -3825,45 +3837,16 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     for (SWCardView *c in @[self.topCard, self.backCard]) {
         __weak SWCardView *wc = c;
         c.zoomBegan = ^{
-            if (wc != wz.topCard || wz.picking || wz.animating) { [wc resetZoom:NO]; return; }
+            if (wc != wz.topCard || wz.picking || wz.animating) { wc.zoomed = NO; return; }
             // A second finger turns a drag into a zoom: put the card back first.
             wz.panGR.enabled = NO; wz.panGR.enabled = YES;
             wz.dragging = NO;
             wz.pastLine = NO;
             [wc setDrag:CGPointZero];
-            wz.zoomDim.frame = wz.view.bounds;
-            [wz.view insertSubview:wz.zoomDim belowSubview:wc];
-            wz.zoomFaded = [NSMapTable strongToStrongObjectsMapTable];
-            for (UIView *v in wz.view.subviews)
-                if (v != wc && v != wz.zoomDim && v.alpha > 0) [wz.zoomFaded setObject:@(v.alpha) forKey:v];
-            [UIView animateWithDuration:0.2 animations:^{
-                for (UIView *v in wz.zoomFaded) v.alpha = 0; // nothing but the photo while zooming
-                wc.layer.shadowOpacity = 0;
-                [wz placeCard:wc back:NO];
-                wz.zoomDim.alpha = 1;
-                wz.navigationController.navigationBar.alpha = 0;
-            }];
-        };
-        c.zoomEnded = ^{
-            [UIView animateWithDuration:0.3 animations:^{ wz.zoomDim.alpha = 0; }];
-        };
-        c.zoomSettled = ^{
-            // The photo is home: bring everything else back, right where it was.
-            NSMapTable *faded = wz.zoomFaded;
-            wz.zoomFaded = nil;
-            [UIView animateWithDuration:0.1 animations:^{
-                for (UIView *v in faded) v.alpha = [[faded objectForKey:v] doubleValue];
-                wc.layer.shadowOpacity = 0.22;
-                wz.navigationController.navigationBar.alpha = 1;
-            }];
+            wz.glow.alpha = 0;
+            [wz placeCard:wc back:NO];
         };
     }
-    self.zoomDim = [[UIView alloc] initWithFrame:self.view.bounds];
-    self.zoomDim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.zoomDim.backgroundColor = UIColor.blackColor;
-    self.zoomDim.userInteractionEnabled = NO;
-    self.zoomDim.alpha = 0;
-    [self.view addSubview:self.zoomDim];
 
     [self refreshUI];
     [self reload];
@@ -3980,10 +3963,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
     self.topCard.active = NO;
     self.backCard.active = NO;
     [self.topCard resetZoom:NO];
-    for (UIView *v in self.zoomFaded) v.alpha = [[self.zoomFaded objectForKey:v] doubleValue];
-    self.zoomFaded = nil;
-    self.zoomDim.alpha = 0;
-    self.navigationController.navigationBar.alpha = 1;
+
 }
 
 - (void)viewWillAppear:(BOOL)animated {
