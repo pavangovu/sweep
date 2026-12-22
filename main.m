@@ -5668,7 +5668,7 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 @property (nonatomic, strong) CAShapeLayer *ringTrack, *ring;
 @property (nonatomic, strong) UILabel *ringLabel;
 @property (nonatomic) CGFloat headerProgress;
-@property (nonatomic) BOOL limited, headerProgressShown;
+@property (nonatomic) BOOL limited, headerProgressShown, asking;
 @end
 
 @implementation SWHomeViewController
@@ -5727,7 +5727,40 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     SWStartLog([NSString stringWithFormat:@"launch, iOS %@, photo access before asking = %ld",
         UIDevice.currentDevice.systemVersion, (long)[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite]]);
     self.headerTitle.text = @"Waiting for photo access…";
+}
+
+// Asked once the screen is up: iOS 26 drops the permission prompt if it's asked for while the first
+// screen is still loading. Tapping the card asks again.
+- (void)askForPhotos {
+    if (self.authorized || self.asking) return;
+    self.asking = YES;
+    self.headerTitle.text = @"Tap here to allow photo access";
+    // If iOS hasn't answered in a moment, try the older way of asking, then touch the library
+    // (which makes iOS ask on its own).
+    __weak typeof(self) wa = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (wa.authorized || [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite] != PHAuthorizationStatusNotDetermined) return;
+        SWStartLog(@"no answer yet: trying the older request");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus st) {
+            SWStartLog([NSString stringWithFormat:@"older request answer = %ld", (long)st]);
+            if (st == PHAuthorizationStatusAuthorized || st == PHAuthorizationStatusLimited)
+                dispatch_async(dispatch_get_main_queue(), ^{ wa.asking = NO; [wa askForPhotos]; });
+        }];
+#pragma clang diagnostic pop
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if ([PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite] != PHAuthorizationStatusNotDetermined) return;
+            SWStartLog(@"still nothing: touching the library");
+            PHFetchOptions *o = [PHFetchOptions new];
+            o.fetchLimit = 1;
+            SWStartLog([NSString stringWithFormat:@"fetch saw %lu, status now %ld", (unsigned long)[PHAsset fetchAssetsWithOptions:o].count,
+                        (long)[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite]]);
+            wa.asking = NO;
+        });
+    });
     [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus st) {
+        dispatch_async(dispatch_get_main_queue(), ^{ self.asking = NO; });
         SWStartLog([NSString stringWithFormat:@"photo access answer = %ld (3 full, 4 limited, 2 denied)", (long)st]);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (st == PHAuthorizationStatusAuthorized || st == PHAuthorizationStatusLimited) {
@@ -5758,6 +5791,11 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     [super viewWillAppear:animated];
     [self updateChrome];
     if (self.authorized) [self refreshCounts];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.authorized) [self askForPhotos];
 }
 
 - (SWRow *)rowKind:(SWRowKind)k title:(NSString *)t symbol:(NSString *)sym colors:(NSArray *)colors {
@@ -5985,7 +6023,10 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     [self.navigationController pushViewController:[SWInboxViewController withTab:0] animated:YES];
 }
 
-- (void)openStats { [self.navigationController pushViewController:[SWStatsViewController new] animated:YES]; }
+- (void)openStats {
+    if (!self.authorized) { [self askForPhotos]; return; }
+    [self.navigationController pushViewController:[SWStatsViewController new] animated:YES];
+}
 
 // Stats arrived after you'd already been sorting. Once, rebuild the totals from what Sweep still
 // remembers: kept, waiting to delete, queued, posted and what it hid. Deleted counts and the daily
@@ -6486,19 +6527,36 @@ static void SWExceptionHandler(NSException *e) {
 
 
 
-@implementation SWAppDelegate
-- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[SWHomeViewController new]];
-    self.window.rootViewController = nav;
-    NSSetUncaughtExceptionHandler(&SWExceptionHandler);
+@interface SWSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+
+// Sweep runs in a window scene: iOS 26 shows permission prompts (like photo access) inside the
+// app's scene, and an app without one never sees them.
+@implementation SWSceneDelegate
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
+    if (![scene isKindOfClass:UIWindowScene.class]) return;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    self.window.rootViewController = [[UINavigationController alloc] initWithRootViewController:[SWHomeViewController new]];
     self.window.tintColor = UIColor.systemIndigoColor;
     [self.window makeKeyAndVisible];
+}
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    SWForgetAlbumCaches(); // shared albums may have changed while Sweep was away
+}
+@end
+
+@implementation SWAppDelegate
+- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
+    NSSetUncaughtExceptionHandler(&SWExceptionHandler);
     return YES;
 }
 
-- (void)applicationDidBecomeActive:(UIApplication *)app {
-    SWForgetAlbumCaches(); // shared albums may have changed while Sweep was away
+- (UISceneConfiguration *)application:(UIApplication *)app configurationForConnectingSceneSession:(UISceneSession *)session
+                              options:(UISceneConnectionOptions *)opts {
+    UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:@"Default" sessionRole:session.role];
+    c.delegateClass = SWSceneDelegate.class;
+    return c;
 }
 @end
 

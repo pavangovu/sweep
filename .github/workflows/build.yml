@@ -1,0 +1,39 @@
+# Builds an unsigned Sweep.ipa with the newest Xcode on GitHub's Mac runners (free for public repos).
+# Run it from the Actions tab or `gh workflow run build.yml`; sign and install it locally with deploy.sh's
+# signing step. Nothing secret is used or stored here.
+name: Build IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use the newest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$X" ] || X=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$X"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build
+        run: |
+          APP=out/Payload/Sweep.app
+          mkdir -p "$APP"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 \
+            -fobjc-arc -fmodules -O2 main.m -o "$APP/Sweep" \
+            -framework UIKit -framework Foundation -framework Photos -framework PhotosUI \
+            -framework AVFoundation -framework CoreData -framework CoreLocation
+          cp Resources/* "$APP/"
+          printf 'APPL????' > "$APP/PkgInfo"
+          cd out && zip -qr Sweep.ipa Payload && ls -l Sweep.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sweep-ipa
+          path: out/Sweep.ipa
