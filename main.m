@@ -1972,13 +1972,13 @@ static void SWPlaceFor(PHAsset *a, void (^done)(NSString *place)) {
     CGRect home = self.imageView.frame;
     CGFloat sc = now.size.width / home.size.width;
     self.imageView.transform = CGAffineTransformMake(sc, 0, 0, sc, CGRectGetMidX(now) - CGRectGetMidX(home), CGRectGetMidY(now) - CGRectGetMidY(home));
-    [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0
+    [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0
                         options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
         self.imageView.transform = CGAffineTransformIdentity;
     } completion:^(BOOL f) {
         tidy(f);
         if (self.zoomSettled) self.zoomSettled();
-        [UIView animateWithDuration:0.18 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 1; }];
+        [UIView animateWithDuration:0.1 animations:^{ for (UIView *c in [self zoomChrome]) c.alpha = 1; }];
     }];
 }
 
@@ -3750,7 +3750,7 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 
     UILayoutGuide *g = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [self.statusLabel.topAnchor constraintEqualToAnchor:g.topAnchor constant:6],
+        [self.statusLabel.topAnchor constraintEqualToAnchor:g.topAnchor constant:14], // room for the icons to bounce
         [self.statusLabel.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:60],
         [self.statusLabel.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-60],
         [self.topBar.topAnchor constraintEqualToAnchor:self.statusLabel.bottomAnchor constant:8],
@@ -3845,13 +3845,13 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
             }];
         };
         c.zoomEnded = ^{
-            [UIView animateWithDuration:0.42 animations:^{ wz.zoomDim.alpha = 0; }];
+            [UIView animateWithDuration:0.3 animations:^{ wz.zoomDim.alpha = 0; }];
         };
         c.zoomSettled = ^{
             // The photo is home: bring everything else back, right where it was.
             NSMapTable *faded = wz.zoomFaded;
             wz.zoomFaded = nil;
-            [UIView animateWithDuration:0.2 animations:^{
+            [UIView animateWithDuration:0.1 animations:^{
                 for (UIView *v in faded) v.alpha = [[faded objectForKey:v] doubleValue];
                 wc.layer.shadowOpacity = 0.22;
                 wz.navigationController.navigationBar.alpha = 1;
@@ -4238,15 +4238,18 @@ static PHAsset *SWBucketThumbAsset(NSString *album) {
 - (void)pulse:(NSString *)key {
     UIView *iv = self.statusItems[key][@"i"];
     if (!iv || ((UIView *)self.statusItems[key][@"v"]).hidden) return;
-    [iv.layer removeAllAnimations];
+    // A pure layer animation: the view itself never changes size, so nothing is left enlarged.
+    CAKeyframeAnimation *k = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+    k.values = @[@1, @1.6, @0.9, @1.08, @1];
+    k.keyTimes = @[@0, @0.25, @0.55, @0.8, @1];
+    k.duration = 0.9;
+    k.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
+                          [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
+                          [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut],
+                          [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
     iv.transform = CGAffineTransformIdentity;
-    [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-        iv.transform = CGAffineTransformMakeScale(2.0, 2.0);
-    } completion:^(BOOL f) {
-        [UIView animateWithDuration:1.0 delay:0.12 usingSpringWithDamping:0.38 initialSpringVelocity:0 options:0 animations:^{
-            iv.transform = CGAffineTransformIdentity;
-        } completion:nil];
-    }];
+    [iv.layer removeAnimationForKey:@"pulse"];
+    [iv.layer addAnimation:k forKey:@"pulse"];
 }
 
 - (void)noteDrop:(NSString *)album {
@@ -5668,7 +5671,9 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 @property (nonatomic) NSInteger refreshToken;
 @property (nonatomic, strong) UIControl *header;
 @property (nonatomic, strong) UILabel *headerTitle, *headerDetail;
-@property (nonatomic, strong) UIView *headerTrack, *headerFill;
+@property (nonatomic, strong) UIView *headerCard;
+@property (nonatomic, strong) CAShapeLayer *ringTrack, *ring;
+@property (nonatomic, strong) UILabel *ringLabel;
 @property (nonatomic) CGFloat headerProgress;
 @end
 
@@ -6017,28 +6022,49 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
 }
 - (void)openKept { [self.navigationController pushViewController:[SWKeptViewController new] animated:YES]; }
 
-// "4,210 of 12,400 sorted" card above the rows; tap for Stats.
+// Progress card above the rows: a ring with the percent, how many are sorted and left. Tap for Stats.
 - (void)buildHeader {
-    self.header = [[UIControl alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 78)];
+    self.header = [[UIControl alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 100)];
     [self.header addTarget:self action:@selector(openStats) forControlEvents:UIControlEventTouchUpInside];
+    self.headerCard = [UIView new];
+    self.headerCard.userInteractionEnabled = NO;
+    self.headerCard.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    self.headerCard.layer.cornerRadius = 20;
+    self.headerCard.layer.cornerCurve = kCACornerCurveContinuous;
+    [self.header addSubview:self.headerCard];
+
+    self.ringTrack = [CAShapeLayer layer];
+    self.ring = [CAShapeLayer layer];
+    for (CAShapeLayer *l in @[self.ringTrack, self.ring]) {
+        l.fillColor = UIColor.clearColor.CGColor;
+        l.lineWidth = 7;
+        l.lineCap = kCALineCapRound;
+        [self.headerCard.layer addSublayer:l];
+    }
+    self.ringTrack.strokeColor = UIColor.tertiarySystemFillColor.CGColor;
+    self.ring.strokeColor = SWHex(0x7B6FD6).CGColor;
+    self.ring.strokeEnd = 0;
+    self.ringLabel = [UILabel new];
+    self.ringLabel.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightBold];
+    self.ringLabel.textAlignment = NSTextAlignmentCenter;
+    self.ringLabel.adjustsFontSizeToFitWidth = YES;
+    [self.headerCard addSubview:self.ringLabel];
+
     self.headerTitle = [UILabel new];
-    self.headerTitle.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    self.headerTitle.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    self.headerTitle.adjustsFontSizeToFitWidth = YES;
+    self.headerTitle.minimumScaleFactor = 0.7;
     self.headerTitle.text = @"Counting your library…";
-    [self.header addSubview:self.headerTitle];
+    [self.headerCard addSubview:self.headerTitle];
     self.headerDetail = [UILabel new];
     self.headerDetail.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
     self.headerDetail.textColor = UIColor.secondaryLabelColor;
-    self.headerDetail.textAlignment = NSTextAlignmentRight;
-    [self.header addSubview:self.headerDetail];
-    self.headerTrack = [UIView new];
-    self.headerTrack.backgroundColor = UIColor.tertiarySystemFillColor;
-    self.headerTrack.layer.cornerRadius = 4;
-    self.headerTrack.clipsToBounds = YES;
-    [self.header addSubview:self.headerTrack];
-    self.headerFill = [UIView new];
-    self.headerFill.backgroundColor = UIColor.labelColor;
-    self.headerFill.layer.cornerRadius = 4;
-    [self.headerTrack addSubview:self.headerFill];
+    [self.headerCard addSubview:self.headerDetail];
+    UIImageView *chev = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:
+        [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold]]];
+    chev.tintColor = UIColor.tertiaryLabelColor;
+    chev.tag = 77;
+    [self.headerCard addSubview:chev];
     self.table.tableHeaderView = self.header;
 }
 
@@ -6046,24 +6072,40 @@ typedef NS_ENUM(NSInteger, SWRowKind) { SWRowRecents, SWRowRandom, SWRowOnThisDa
     [super viewDidLayoutSubviews];
     CGFloat W = self.view.bounds.size.width;
     CGFloat l = 18 + self.view.safeAreaInsets.left, r = W - 18 - self.view.safeAreaInsets.right;
-    if (self.header.frame.size.width != W) { self.header.frame = CGRectMake(0, 0, W, 78); self.table.tableHeaderView = self.header; }
-    self.headerTitle.frame = CGRectMake(l, 12, r - l - 110, 24);
-    self.headerDetail.frame = CGRectMake(r - 110, 12, 110, 24);
-    self.headerTrack.frame = CGRectMake(l, 44, r - l, 8);
-    self.headerFill.frame = CGRectMake(0, 0, (r - l) * self.headerProgress, 8);
+    if (self.header.frame.size.width != W) { self.header.frame = CGRectMake(0, 0, W, 100); self.table.tableHeaderView = self.header; }
+    self.headerCard.frame = CGRectMake(l - 2, 8, r - l + 4, 84);
+    CGFloat cw = self.headerCard.bounds.size.width, D = 58, rx = 14, ry = (84 - D) / 2;
+    UIBezierPath *circle = [UIBezierPath bezierPathWithArcCenter:CGPointMake(rx + D / 2, ry + D / 2) radius:D / 2 - 4
+                                                     startAngle:-M_PI_2 endAngle:3 * M_PI_2 clockwise:YES];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.ringTrack.path = self.ring.path = circle.CGPath;
+    [CATransaction commit];
+    self.ringLabel.frame = CGRectMake(rx + 9, ry + D / 2 - 10, D - 18, 20);
+    CGFloat tx = rx + D + 16;
+    self.headerTitle.frame = CGRectMake(tx, 20, cw - tx - 36, 26);
+    self.headerDetail.frame = CGRectMake(tx, 46, cw - tx - 36, 20);
+    UIView *chev = [self.headerCard viewWithTag:77];
+    [chev sizeToFit];
+    chev.center = CGPointMake(cw - 20, 42);
 }
 
 - (void)updateHeaderTotal:(NSUInteger)total left:(NSUInteger)left {
     NSUInteger sorted = total - MIN(left, total);
     self.headerProgress = total ? (CGFloat)sorted / total : 0;
     self.headerTitle.text = left == 0 && total ? @"Everything's sorted 🎉"
-        : [NSString stringWithFormat:@"%@ of %@ sorted", SWFormatCount(sorted), SWFormatCount(total)];
-    NSMutableAttributedString *d = [[NSMutableAttributedString alloc] initWithString:
-        [NSString stringWithFormat:@"%d%%  Stats ", (int)floor(self.headerProgress * 100)]
-        attributes:@{NSFontAttributeName: self.headerDetail.font, NSForegroundColorAttributeName: UIColor.secondaryLabelColor}];
-    [d appendAttributedString:SWSymbolText(@"chevron.right", @"", [UIFont systemFontOfSize:12 weight:UIFontWeightBold], UIColor.tertiaryLabelColor)];
-    self.headerDetail.attributedText = d;
-    [UIView animateWithDuration:0.4 animations:^{ [self.view setNeedsLayout]; [self.view layoutIfNeeded]; }];
+        : [NSString stringWithFormat:@"%@ left to sort", SWFormatCount(left)];
+    self.headerDetail.text = [NSString stringWithFormat:@"%@ of %@ done", SWFormatCount(sorted), SWFormatCount(total)];
+    int pct = (int)floor(self.headerProgress * 100);
+    self.ringLabel.text = sorted > 0 && pct == 0 ? @"<1%" : [NSString stringWithFormat:@"%d%%", pct];
+    CGFloat to = sorted > 0 ? MAX(0.02, self.headerProgress) : 0; // a sliver once you've started
+    CABasicAnimation *an = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+    an.fromValue = @(self.ring.presentationLayer ? self.ring.presentationLayer.strokeEnd : self.ring.strokeEnd);
+    an.toValue = @(to);
+    an.duration = 0.6;
+    an.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    self.ring.strokeEnd = to;
+    [self.ring addAnimation:an forKey:@"fill"];
 }
 
 - (void)unkeepMonthFromUnused:(NSDate *)from to:(NSDate *)to {
